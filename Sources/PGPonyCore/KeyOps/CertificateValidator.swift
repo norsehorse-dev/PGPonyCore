@@ -50,7 +50,29 @@ enum CertificateValidator {
         /// expired encryption subkey only stops new encryption to it, as in
         /// gpg 2.4.4, which decrypts with an expired subkey and with a revoked
         /// one. Revocation is judged by the callers, never here.
+        /// 8.5.0 build 9 (Android 4.8.0 #108, #136): any binding the primary
+        /// made that granted encryption, or the ADSK flag, counts, not only the
+        /// newest, so a subkey later re-bound without the encryption flag
+        /// still opens what was sent to it. A subkey never bound for
+        /// encryption still does not.
         case decrypt
+        /// 8.5.0 build 9 (Android 4.8.0 #108): bound with the ADSK flag (RFC
+        /// 9580 key flags, second octet 0x04), trusted, not expired. Such a
+        /// subkey gets its own copy of the session key alongside the
+        /// encryption subkey that is chosen, as GnuPG 2.4.1 and later do.
+        case additionalDecryption
+    }
+
+    /// 8.5.0 build 9 (#108): whether key flags (subpacket 27, every octet)
+    /// grant encryption (0x04 or 0x08 in the first octet).
+    static func grantsEncryption(_ flags: [UInt8]) -> Bool {
+        (flags.first ?? 0) & 0x0C != 0
+    }
+
+    /// 8.5.0 build 9 (#108): whether key flags carry the ADSK flag (0x04 in
+    /// the second octet).
+    static func grantsAdditionalDecryption(_ flags: [UInt8]) -> Bool {
+        flags.count > 1 && flags[1] & 0x04 != 0
     }
 
     enum Verdict: Equatable {
@@ -171,7 +193,8 @@ enum CertificateValidator {
                                        primaryBody: primaryBody) else { return false }
         let (binding, verdict) = found
         let trusted = verdict == .valid || pinned.contains(fingerprint(ofKeyBody: subkeyBody))
-        let flags = binding.hashedSubpackets.first(where: { $0.type == 27 })?.data.first
+        let flagOctets = binding.hashedSubpackets.first(where: { $0.type == 27 })?.data
+        let flags = flagOctets?.first
         switch purpose {
         case .any:
             return true
@@ -179,15 +202,41 @@ enum CertificateValidator {
             guard trusted else { return false }
             if let flags, flags & 0x0C == 0 { return false }
             return !isExpired(binding, subkeyBody: subkeyBody, at: date)
+        case .additionalDecryption:
+            guard trusted, let flagOctets, grantsAdditionalDecryption(flagOctets) else { return false }
+            return !isExpired(binding, subkeyBody: subkeyBody, at: date)
         case .decrypt:
             guard trusted else { return false }
-            if let flags, flags & 0x0C == 0 { return false }
-            return true
+            guard let flagOctets else { return true }
+            if grantsEncryption(flagOctets) || grantsAdditionalDecryption(flagOctets) { return true }
+            // 8.5.0 build 9 (#136): an older binding that granted it.
+            return anyBindingGrantsDecryption(subkeyBody: subkeyBody, signatures: signatures,
+                                              primaryBody: primaryBody, pinned: pinned)
         case .sign:
             guard trusted, let flags, flags & 0x02 != 0 else { return false }
             guard !isExpired(binding, subkeyBody: subkeyBody, at: date) else { return false }
             return backSignatureVerifies(in: binding, subkeyBody: subkeyBody, primaryBody: primaryBody)
         }
+    }
+
+    /// 8.5.0 build 9 (#136): true when any binding the primary made over the
+    /// subkey grants encryption or carries the ADSK flag and verifies (or, for
+    /// a subkey in `pinned`, cannot be checked here).
+    static func anyBindingGrantsDecryption(subkeyBody: [UInt8], signatures: [[UInt8]], primaryBody: [UInt8],
+                                           pinned: Set<[UInt8]>) -> Bool {
+        let isPinned = pinned.contains(fingerprint(ofKeyBody: subkeyBody))
+        for body in signatures {
+            guard let sig = try? OpenPGPPacketParser.parseSignaturePacket(body: body),
+                  sig.signatureType == 0x18, issuedBy(primaryBody: primaryBody, sig),
+                  let flags = sig.hashedSubpackets.first(where: { $0.type == 27 })?.data,
+                  grantsEncryption(flags) || grantsAdditionalDecryption(flags) else { continue }
+            let verdicts = bindingDocuments(primaryBody: primaryBody, subkeyBody: subkeyBody,
+                                            signatureVersion: sig.version).map {
+                verify(sig, signerBody: primaryBody, document: $0)
+            }
+            if verdicts.contains(.valid) || (isPinned && verdicts.contains(.uncheckable)) { return true }
+        }
+        return false
     }
 
     /// Signer attribution: a trusted binding (as `qualifies`) and a verified

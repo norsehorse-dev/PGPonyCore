@@ -112,6 +112,9 @@ enum Keccak {
     /// LibrePGP1024Tests; used only by gpg's X448 ECC key-share KDF.
     static func sha3_512(_ input: [UInt8]) -> [UInt8] { sponge(input, domain: 0x06, outLen: 64, rate: 72) }
     static func shake256(_ input: [UInt8], outLen: Int) -> [UInt8] { sponge(input, domain: 0x1f, outLen: outLen) }
+    /// 8.5.0 build 13: SHAKE128 (rate 168), which ML-DSA expands its matrix
+    /// with (FIPS 204, ExpandA). Used only by MLDSA44 key generation.
+    static func shake128(_ input: [UInt8], outLen: Int) -> [UInt8] { sponge(input, domain: 0x1f, outLen: outLen, rate: 168) }
 
     // MARK: - Incremental sponge (8.3.0, 4.1)
 

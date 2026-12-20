@@ -43,6 +43,7 @@
 import Foundation
 import CryptoKit
 import Security
+import Observation
 
 enum CertificationService {
 
@@ -171,6 +172,10 @@ enum CertificationService {
         switch body[5] {
         case 22: return isLegacyEd25519(body)
         case 1, 3: return true
+        // 8.5.0 build 10 (Android 4.8.1, #117): ECDSA. signKeyTargeted signs
+        // it with the curve's hash and reads the card's r || s; the card's
+        // own signature algorithm (requireCardHolds) decides the curve.
+        case 19: return true
         default: return false
         }
     }
@@ -695,6 +700,9 @@ enum CertificationService {
 
 // MARK: - Local-only certifications
 
-// CORE NOTE: the app also defines LocalCertificationStore here, which keeps
-// local (non-exportable) certifications in the Keychain. Storage is
-// application logic, so it stays in the app.
+// CORE NOTE: the app also defines, here, LocalCertificationStore (local,
+// non-exportable certifications kept in the Keychain), and from 8.5.0
+// TrustFromCertification, CertifiedTrustStore and PGPKeyModel's
+// effectiveTrustLevel (validity from your own certifications and trust
+// signatures). They read the app's keyring, trust levels and Keychain, so
+// they stay in the app.

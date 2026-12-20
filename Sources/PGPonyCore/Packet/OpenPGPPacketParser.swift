@@ -543,7 +543,7 @@ class OpenPGPPacketParser {
             // SEIPDv1 and carries the cipher octet itself.
             if CompositeSuite.from(algId: pkesk.algorithm) != nil {
                 pgpDebugLog("DEBUG Parser: PKESK v\(pkesk.version) ML-KEM composite (algo \(pkesk.algorithm)) targets key ID = \(pkesk.keyID.map { String(format: "%02x", $0) }.joined())")
-                if let sk = CompositeKEMPacket.trySessionKey(pkesk: pkesk, keys: compositeKeys) {
+                if let sk = try CompositeKEMPacket.trySessionKey(pkesk: pkesk, keys: compositeKeys) {
                     if pkesk.version == 3 {
                         sessionAlgorithmID = pkesk.symmetricAlgorithm != 0 ? pkesk.symmetricAlgorithm : 9
                     } else {
@@ -1307,6 +1307,34 @@ class OpenPGPPacketParser {
         var ids: [[UInt8]] = []
         for p in packets where p.tag == 1 {
             if let pkesk = try? parsePKESK(body: p.body) { ids.append(pkesk.keyID) }
+        }
+        return ids
+    }
+
+    /// 8.5.0 build 6 (plan 3f): the recipient key ID of EVERY PKESK in a
+    /// message, read from the packet head alone, so a PKESK whose algorithm
+    /// `parsePKESK` does not read (or reads without an ID) is still listed.
+    /// v3: the 8-octet key ID. v6: the key ID of the fingerprint it names
+    /// (trailing 8 octets for a v4 key, leading 8 otherwise), or all zeros
+    /// for an anonymous recipient. For choosing which key pairs to unlock.
+    static func allRecipientKeyIDs(_ data: Data) -> [[UInt8]] {
+        guard let packets = try? parsePackets(data: Array(data)) else { return [] }
+        var ids: [[UInt8]] = []
+        for p in packets where p.tag == 1 {
+            let body = p.body
+            guard let version = body.first else { continue }
+            if version == 3 {
+                guard body.count >= 9 else { continue }
+                ids.append(Array(body[1..<9]))
+            } else if version == 6 {
+                guard body.count >= 2 else { continue }
+                let size = Int(body[1])
+                if size == 0 { ids.append([UInt8](repeating: 0, count: 8)); continue }
+                guard size >= 9, body.count >= 2 + size else { continue }
+                let keyVersion = body[2]
+                let fingerprint = Array(body[3..<(2 + size)])
+                ids.append(keyVersion == 4 ? Array(fingerprint.suffix(8)) : Array(fingerprint.prefix(8)))
+            }
         }
         return ids
     }
@@ -2702,6 +2730,11 @@ class OpenPGPPacketParser {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("-----BEGIN") {
                 inBody = false
+                // 8.5.0 build 12 (Android 4.8.0): text ahead of the armor
+                // (a note, a mail body) with a blank line in it used to be
+                // collected as if it were the block's base64. The block
+                // starts here, so nothing before it counts.
+                base64Lines.removeAll()
                 continue
             }
             if trimmed.hasPrefix("-----END") {

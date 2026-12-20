@@ -226,9 +226,8 @@ enum OfflineMode {
     static let key = "pgpony_offline_mode"
 
     /// The App Group defaults suite, so the flag is one value across processes.
-    static var store: UserDefaults {
-        UserDefaults(suiteName: appGroup) ?? .standard
-    }
+    /// 8.4.1 build 6 (plan 3.1): one instance, like KeychainService.sharedDefaults.
+    nonisolated(unsafe) static let store: UserDefaults = UserDefaults(suiteName: appGroup) ?? .standard
 
     /// Off by default: an existing user's connectivity does not change on update.
     nonisolated static var isOn: Bool {

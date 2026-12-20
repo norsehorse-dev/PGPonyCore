@@ -467,6 +467,329 @@ class V6KeyGenerator {
         )
     }
 
+    // MARK: - Generate (composite primary in the Secure Enclave; 8.5.0 build 1)
+
+    /// 8.5.0 build 1 (plan 1): the key `generateComposite` makes, with both
+    /// post-quantum halves generated and held by the Secure Enclave: the
+    /// ML-DSA half of the primary and the ML-KEM half of the encryption
+    /// subkey. The public key is byte for byte the layout `generateComposite`
+    /// writes, so nothing that reads one can tell them apart.
+    ///
+    /// The secret ring carries a stub for each of the two components
+    /// (SecretStub) and no secret octets. The enclave's blob and the classical
+    /// secret of each component go into one Keychain record per component
+    /// (EnclaveKeyStore), saved here, so the returned ring is usable at once.
+    /// There is no passphrase: nothing in the ring is left to protect, and
+    /// the records are behind Face ID or the device passcode.
+    ///
+    /// The self-signatures are made by the new key, so this asks the user
+    /// once. If they cancel, or anything fails, no record is left behind.
+    /// `protectRecords` is false only in the unit tests (the simulator has no
+    /// passcode to satisfy the access control).
+    ///
+    /// 8.5.0 build 10 (plan 2e): each component on its own. `enclavePrimary`
+    /// and `enclaveSubkey` say which of the two the enclave holds; the other
+    /// is an ordinary software secret, locked with `passphrase` like any other
+    /// key. At least one of the two is in the enclave.
+    static func generateCompositeEnclave(
+        name: String,
+        email: String,
+        expirationInterval: TimeInterval?,
+        suite: CompositeSignSuite = .mldsa65Ed25519,
+        enclavePrimary: Bool = true,
+        enclaveSubkey: Bool = true,
+        passphrase: String? = nil,
+        provider: EnclaveKeyProvider = EnclaveKeySession.provider,
+        protectRecords: Bool = true
+    ) throws -> V6KeyGeneratorResult {
+        precondition(enclavePrimary || enclaveSubkey, "one component in the enclave at least")
+        guard provider.isAvailable else { throw EnclaveKeyError.unavailable }
+        let recordAccess: SecAccessControl? = protectRecords ? try EnclaveKeyStore.recordAccessControl() : nil
+        let context = EnclaveKeySession.newContext()
+        let creationTime = UInt32(Date().timeIntervalSince1970)
+        let lock: V6SecretLock? = (enclavePrimary && enclaveSubkey)
+            ? nil : try lockPassphrase(from: passphrase).map { try makeV6Lock(passphrase: $0) }
+
+        // Primary: a software EdDSA keypair and an ML-DSA key, in the enclave
+        // or in software.
+        let eddsaPublic: [UInt8]
+        let eddsaSecret: [UInt8]
+        switch suite {
+        case .mldsa65Ed25519:
+            let edKey = Curve25519.Signing.PrivateKey()
+            eddsaPublic = Array(edKey.publicKey.rawRepresentation)
+            eddsaSecret = Array(edKey.rawRepresentation)
+        case .mldsa87Ed448:
+            eddsaSecret = try Ed448.generateSeed()
+            eddsaPublic = try Ed448.publicKey(seed: eddsaSecret)
+        }
+        let signKind = EnclaveKeyKind(suite: suite)
+        var primaryBlob: Data? = nil
+        var primarySoftwareSecret: [UInt8] = []
+        let mldsaPublic: [UInt8]
+        if enclavePrimary {
+            let mldsaKey = try provider.generate(kind: signKind, context: context)
+            guard mldsaKey.publicKey.count == suite.mldsaPublicLength else {
+                throw EnclaveKeyError.operationFailed("public key size")
+            }
+            primaryBlob = mldsaKey.blob
+            mldsaPublic = Array(mldsaKey.publicKey)
+        } else {
+            let mldsaSeed = try MLDSAService.randomSeed()
+            mldsaPublic = try MLDSAService.publicKey(fromSeed: mldsaSeed, suite: suite)
+            primarySoftwareSecret = eddsaSecret + mldsaSeed
+        }
+        let primaryPubBody = buildV6PublicKeyBody(
+            creationTime: creationTime, algorithm: suite.rawValue,
+            keyMaterial: eddsaPublic + mldsaPublic)
+        let fingerprint = computeV6Fingerprint(packetBody: primaryPubBody)
+        let primaryFingerprintHex = fingerprint.map { String(format: "%02X", $0) }.joined()
+        let primaryRecord = primaryBlob.map { EnclaveKeyRecord(kind: signKind, classicalSecret: eddsaSecret, blob: $0) }
+        let signer: V6SignatureKey
+        if let primaryRecord {
+            signer = .enclaveComposite(
+                suite, EnclaveKeySession(fingerprint: primaryFingerprintHex, kind: signKind,
+                                         record: primaryRecord, context: context, provider: provider))
+        } else {
+            signer = .composite(suite, compositeSecret: primarySoftwareSecret)
+        }
+
+        let userID = UserIDFormat.compose(name: name, email: email)
+        let userIDBytes = Array(userID.utf8)
+
+        // The three self-signatures. With the primary in the enclave, the
+        // first is where the user is asked.
+        let directKeySig = try buildV6DirectKeySignature(
+            signer: signer, primaryKeyBody: primaryPubBody, primaryFingerprint: fingerprint,
+            creationTime: creationTime, expirationInterval: expirationInterval)
+        let selfSig = try buildV6CertificationSignature(
+            signer: signer, primaryKeyBody: primaryPubBody, primaryFingerprint: fingerprint,
+            userIDBytes: userIDBytes, creationTime: creationTime)
+
+        // Encryption subkey: a software X25519 or X448 keypair and an ML-KEM
+        // key, in the enclave or in software.
+        let kemSuite: CompositeSuite = suite == .mldsa87Ed448 ? .ietf1024 : .ietf768
+        let eccPublic: [UInt8]
+        let eccSecret: [UInt8]
+        switch kemSuite {
+        case .ietf768:
+            let xKey = Curve25519.KeyAgreement.PrivateKey()
+            eccPublic = Array(xKey.publicKey.rawRepresentation)
+            eccSecret = Array(xKey.rawRepresentation)
+        case .ietf1024:
+            let x448Private = try X448.generatePrivateKey()
+            eccPublic = Array(try X448.publicKey(for: x448Private))
+            eccSecret = Array(x448Private)
+        }
+        let kemKind = EnclaveKeyKind(level: kemSuite.mlkemLevel)
+        var encRecord: EnclaveKeyRecord? = nil
+        var encSoftwareSecret: [UInt8] = []
+        let mlkemPublic: [UInt8]
+        if enclaveSubkey {
+            let mlkemKey = try provider.generate(kind: kemKind, context: context)
+            guard mlkemKey.publicKey.count == kemSuite.mlkemPublicBytes else {
+                throw EnclaveKeyError.operationFailed("public key size")
+            }
+            encRecord = EnclaveKeyRecord(kind: kemKind, classicalSecret: eccSecret, blob: mlkemKey.blob)
+            mlkemPublic = Array(mlkemKey.publicKey)
+        } else {
+            let mlkemSeed = try secureRandomBytes(64)                        // d‖z
+            let (pub, _) = try MLKEMService.generateKeyPair(seed: Data(mlkemSeed), level: kemSuite.mlkemLevel)
+            mlkemPublic = Array(pub)
+            encSoftwareSecret = eccSecret + mlkemSeed
+        }
+        let encPubBody = buildV6PublicKeyBody(
+            creationTime: creationTime, algorithm: kemSuite.algId,
+            keyMaterial: eccPublic + mlkemPublic)
+        let encFingerprintHex = computeV6Fingerprint(packetBody: encPubBody)
+            .map { String(format: "%02X", $0) }.joined()
+        let encBindingSig = try buildV6SubkeyBindingSignature(
+            signer: signer, primaryKeyBody: primaryPubBody, primaryFingerprint: fingerprint,
+            subkeyBody: encPubBody, creationTime: creationTime,
+            expirationInterval: expirationInterval, keyFlags: 0x0C)
+
+        let primarySecretBody: [UInt8]
+        if primaryRecord != nil {
+            guard let stub = SecretStub.enclaveStubBody(publicBody: primaryPubBody) else {
+                throw EnclaveKeyError.operationFailed("stub")
+            }
+            primarySecretBody = stub
+        } else {
+            primarySecretBody = try buildV6SecretKeyBody(
+                publicBody: primaryPubBody, rawPrivateKey: primarySoftwareSecret, lock: lock, packetTagID: 0xC5)
+        }
+        let encSecretBody: [UInt8]
+        if encRecord != nil {
+            guard let stub = SecretStub.enclaveStubBody(publicBody: encPubBody) else {
+                throw EnclaveKeyError.operationFailed("stub")
+            }
+            encSecretBody = stub
+        } else {
+            encSecretBody = try buildV6SecretKeyBody(
+                publicBody: encPubBody, rawPrivateKey: encSoftwareSecret, lock: lock, packetTagID: 0xC7)
+        }
+
+        var pubKeyPackets = Data()
+        pubKeyPackets.append(buildPacket(tag: 6,  body: Data(primaryPubBody)))
+        pubKeyPackets.append(buildPacket(tag: 2,  body: Data(directKeySig)))
+        pubKeyPackets.append(buildPacket(tag: 13, body: Data(userIDBytes)))
+        pubKeyPackets.append(buildPacket(tag: 2,  body: Data(selfSig)))
+        pubKeyPackets.append(buildPacket(tag: 14, body: Data(encPubBody)))
+        pubKeyPackets.append(buildPacket(tag: 2,  body: Data(encBindingSig)))
+
+        var secretKeyPackets = Data()
+        secretKeyPackets.append(buildPacket(tag: 5,  body: Data(primarySecretBody)))
+        secretKeyPackets.append(buildPacket(tag: 2,  body: Data(directKeySig)))
+        secretKeyPackets.append(buildPacket(tag: 13, body: Data(userIDBytes)))
+        secretKeyPackets.append(buildPacket(tag: 2,  body: Data(selfSig)))
+        secretKeyPackets.append(buildPacket(tag: 7,  body: Data(encSecretBody)))
+        secretKeyPackets.append(buildPacket(tag: 2,  body: Data(encBindingSig)))
+
+        // The records last, once every signature is made. If the second save
+        // fails, the first is removed so half a key is never left behind.
+        if let primaryRecord {
+            try EnclaveKeyStore.save(primaryRecord, fingerprint: primaryFingerprintHex, accessControl: recordAccess)
+        }
+        if let encRecord {
+            do {
+                try EnclaveKeyStore.save(encRecord, fingerprint: encFingerprintHex, accessControl: recordAccess)
+            } catch {
+                if primaryRecord != nil { EnclaveKeyStore.delete(fingerprint: primaryFingerprintHex) }
+                throw error
+            }
+        }
+
+        return V6KeyGeneratorResult(
+            fingerprint: fingerprint.map { String(format: "%02x", $0) }.joined(),
+            publicKeyData: pubKeyPackets,
+            privateKeyData: secretKeyPackets,
+            armoredPublicKey: armorData(pubKeyPackets, type: .publicKey),
+            armoredPrivateKey: armorData(secretKeyPackets, type: .secretKey)
+        )
+    }
+
+    // MARK: - One component in the Secure Enclave (8.5.0 build 10, plan 2e)
+
+    /// Append a subkey whose post-quantum half the Secure Enclave makes and
+    /// holds, under any v6 primary (classical or composite, in software or in
+    /// the enclave): an ML-KEM-768 + X25519 or ML-KEM-1024 + X448 encryption
+    /// subkey, or an ML-DSA-65 + Ed25519 or ML-DSA-87 + Ed448 signing subkey
+    /// with the 0x19 back-signature it makes itself. The secret ring gets a
+    /// stub, and the component's record goes into the Keychain last, once
+    /// every signature is made. The public key is the layout `addV6Subkey`
+    /// writes for the same kind.
+    static func addV6EnclaveSubkey(
+        publicKeyData: Data,
+        secretKeyData: Data,
+        primarySigner: V6SignatureKey,
+        primaryFingerprint: [UInt8],
+        kind: EnclaveKeyKind,
+        expirationInterval: TimeInterval?,
+        provider: EnclaveKeyProvider = EnclaveKeySession.provider,
+        protectRecords: Bool = true
+    ) throws -> V6AddSubkeyResult {
+        guard provider.isAvailable else { throw EnclaveKeyError.unavailable }
+        let recordAccess: SecAccessControl? = protectRecords ? try EnclaveKeyStore.recordAccessControl() : nil
+        let context = EnclaveKeySession.newContext()
+        let creationTime = UInt32(Date().timeIntervalSince1970)
+
+        let pubPackets = try OpenPGPPacketParser.parsePackets(data: Array(publicKeyData))
+        guard let primaryPkt = pubPackets.first(where: { $0.tag == 6 }), primaryPkt.body.first == 6 else {
+            throw V6EditError.noPrimary
+        }
+        let primaryBody = primaryPkt.body
+
+        let subBody: [UInt8]
+        let record: EnclaveKeyRecord
+        let keyFlags: UInt8
+        var backSig: [UInt8]? = nil
+
+        switch kind {
+        case .mlkem768, .mlkem1024:
+            let suite: CompositeSuite = kind == .mlkem768 ? .ietf768 : .ietf1024
+            let eccPublic: [UInt8]
+            let eccSecret: [UInt8]
+            switch suite {
+            case .ietf768:
+                let xKey = Curve25519.KeyAgreement.PrivateKey()
+                eccPublic = Array(xKey.publicKey.rawRepresentation)
+                eccSecret = Array(xKey.rawRepresentation)
+            case .ietf1024:
+                let x448Private = try X448.generatePrivateKey()
+                eccPublic = Array(try X448.publicKey(for: x448Private))
+                eccSecret = Array(x448Private)
+            }
+            let mlkemKey = try provider.generate(kind: kind, context: context)
+            guard mlkemKey.publicKey.count == suite.mlkemPublicBytes else {
+                throw EnclaveKeyError.operationFailed("public key size")
+            }
+            subBody = buildV6PublicKeyBody(creationTime: creationTime, algorithm: suite.algId,
+                                           keyMaterial: eccPublic + Array(mlkemKey.publicKey))
+            record = EnclaveKeyRecord(kind: kind, classicalSecret: eccSecret, blob: mlkemKey.blob)
+            keyFlags = 0x0C
+        case .mldsa65, .mldsa87:
+            let suite: CompositeSignSuite = kind == .mldsa65 ? .mldsa65Ed25519 : .mldsa87Ed448
+            let eddsaPublic: [UInt8]
+            let eddsaSecret: [UInt8]
+            switch suite {
+            case .mldsa65Ed25519:
+                let edKey = Curve25519.Signing.PrivateKey()
+                eddsaPublic = Array(edKey.publicKey.rawRepresentation)
+                eddsaSecret = Array(edKey.rawRepresentation)
+            case .mldsa87Ed448:
+                eddsaSecret = try Ed448.generateSeed()
+                eddsaPublic = try Ed448.publicKey(seed: eddsaSecret)
+            }
+            let mldsaKey = try provider.generate(kind: kind, context: context)
+            guard mldsaKey.publicKey.count == suite.mldsaPublicLength else {
+                throw EnclaveKeyError.operationFailed("public key size")
+            }
+            subBody = buildV6PublicKeyBody(creationTime: creationTime, algorithm: suite.rawValue,
+                                           keyMaterial: eddsaPublic + Array(mldsaKey.publicKey))
+            record = EnclaveKeyRecord(kind: kind, classicalSecret: eddsaSecret, blob: mldsaKey.blob)
+            keyFlags = 0x02
+            let subFP = computeV6Fingerprint(packetBody: subBody)
+            let session = EnclaveKeySession(fingerprint: subFP.map { String(format: "%02X", $0) }.joined(),
+                                            kind: kind, record: record, context: context, provider: provider)
+            backSig = try buildV6PrimaryKeyBindingSignature(
+                subkeySigner: .enclaveComposite(suite, session), primaryKeyBody: primaryBody,
+                subkeyBody: subBody, subkeyFingerprint: subFP, creationTime: creationTime)
+        }
+
+        let subFP = computeV6Fingerprint(packetBody: subBody)
+        let binding = try buildV6SubkeyBindingSignature(
+            signer: primarySigner,
+            primaryKeyBody: primaryBody,
+            primaryFingerprint: primaryFingerprint,
+            subkeyBody: subBody,
+            creationTime: creationTime,
+            expirationInterval: expirationInterval,
+            keyFlags: keyFlags,
+            embeddedBackSignature: backSig
+        )
+        guard let stub = SecretStub.enclaveStubBody(publicBody: subBody) else {
+            throw EnclaveKeyError.operationFailed("stub")
+        }
+
+        var newPublic = publicKeyData
+        newPublic.append(buildPacket(tag: 14, body: Data(subBody)))
+        newPublic.append(buildPacket(tag: 2, body: Data(binding)))
+
+        var newSecret = secretKeyData
+        newSecret.append(buildPacket(tag: 7, body: Data(stub)))
+        newSecret.append(buildPacket(tag: 2, body: Data(binding)))
+
+        try EnclaveKeyStore.save(record, fingerprint: subFP.map { String(format: "%02X", $0) }.joined(),
+                                 accessControl: recordAccess)
+
+        return V6AddSubkeyResult(
+            publicKeyData: newPublic,
+            secretKeyData: newSecret,
+            armoredPublicKey: armorData(newPublic, type: .publicKey),
+            subkeyFingerprintHex: subFP.map { String(format: "%02x", $0) }.joined()
+        )
+    }
+
     // MARK: - v6 expiration edit (issue #4)
 
     enum V6EditError: LocalizedError {
@@ -724,6 +1047,218 @@ class V6KeyGenerator {
         return (publicKeyData: newPublic, secretKeyData: newSecret)
     }
 
+    // MARK: - 8.5.0 build 11 (Android 4.8.1): Refresh Self-Signatures on v6 keys
+
+    struct V6RefreshResult {
+        let publicKeyData: Data
+        let secretKeyData: Data
+        let userIDsResigned: Int
+        let subkeysResigned: Int
+        /// Lowercase hex fingerprints of signing subkeys that kept their old
+        /// binding because no back-signature could be made here.
+        let passedOver: [String]
+    }
+
+    /// Sign the self-signatures of a v6 key pair again (Ed25519 or a composite
+    /// ML-DSA primary), each keeping the expiry it carries: the direct key
+    /// signature, every live User ID's certification and every live subkey's
+    /// binding. Only signatures by the primary that verify are signed again, so
+    /// nothing grafted becomes real. A revoked or expired User ID or subkey keeps
+    /// its old signatures. A signing subkey needs a fresh back-signature from its
+    /// own secret: `signingSubkeys` (by 32-octet fingerprint) holds the ones on
+    /// this device, and any other keeps its old binding and is reported.
+    static func refreshV6SelfSignatures(
+        publicKeyData: Data,
+        secretKeyData: Data,
+        primarySigner: V6SignatureKey,
+        primaryFingerprint: [UInt8],
+        signingSubkeys: [[UInt8]: V6SignatureKey],
+        now: Date = Date()
+    ) throws -> V6RefreshResult {
+        let pubPackets = try OpenPGPPacketParser.parsePackets(data: Array(publicKeyData))
+        guard let primaryIndex = pubPackets.firstIndex(where: { $0.tag == 6 }) else { throw V6EditError.noPrimary }
+        let primaryBody = pubPackets[primaryIndex].body
+
+        func parsedSelf(_ range: Range<Int>) -> [OpenPGPPacketParser.ParsedSignature] {
+            range.compactMap { k in
+                guard pubPackets[k].tag == 2,
+                      let sig = try? OpenPGPPacketParser.parseSignaturePacket(body: pubPackets[k].body),
+                      CertificateValidator.issuedBy(primaryBody: primaryBody, sig) else { return nil }
+                return sig
+            }
+        }
+        func blockEnd(after index: Int) -> Int {
+            pubPackets[(index + 1)...].firstIndex(where: { $0.tag != 2 && $0.tag != 12 }) ?? pubPackets.count
+        }
+        func newest(_ sigs: [OpenPGPPacketParser.ParsedSignature]) -> OpenPGPPacketParser.ParsedSignature? {
+            sigs.max { ($0.creationTime ?? .distantPast) < ($1.creationTime ?? .distantPast) }
+        }
+        func keptExpiry(_ sig: OpenPGPPacketParser.ParsedSignature) -> TimeInterval? {
+            guard let d = sig.hashedSubpackets.first(where: { $0.type == 9 })?.data, d.count == 4 else { return nil }
+            let seconds = UInt32(d[0]) << 24 | UInt32(d[1]) << 16 | UInt32(d[2]) << 8 | UInt32(d[3])
+            return seconds == 0 ? nil : TimeInterval(seconds)
+        }
+
+        // Every new signature is newer than every self-signature on the key.
+        var latest: UInt32 = 0
+        for sig in parsedSelf(0..<pubPackets.count) {
+            latest = max(latest, UInt32(max(0, min((sig.creationTime ?? .distantPast).timeIntervalSince1970, Double(UInt32.max)))))
+        }
+        let sigCreation = max(UInt32(now.timeIntervalSince1970), latest &+ 1)
+
+        // 1. The direct key signature.
+        let primaryEnd = pubPackets[(primaryIndex + 1)...].firstIndex(where: { $0.tag == 13 || $0.tag == 14 || $0.tag == 17 })
+            ?? pubPackets.count
+        var newDirect: [UInt8]? = nil
+        let directDocument = directKeyDocumentChunks(primaryKeyBody: primaryBody)
+        if let old = newest(parsedSelf((primaryIndex + 1)..<primaryEnd).filter { $0.signatureType == 0x1F }),
+           CertificateValidator.verify(old, signerBody: primaryBody, document: directDocument) == .valid {
+            newDirect = try assembleV6Signature(
+                signer: primarySigner, sigType: 0x1F, documentHashChunks: directDocument,
+                hashedSubpackets: carriedSubpackets(from: old.hashedSubpackets, creationTime: sigCreation,
+                                                    expirationInterval: keptExpiry(old),
+                                                    embeddedBackSignature: nil, issuerFingerprint: primaryFingerprint),
+                unhashedSubpackets: [])
+        }
+
+        // 2. User IDs, by their order in the ring.
+        var newCerts: [[UInt8]?] = []
+        for (idx, pkt) in pubPackets.enumerated() where pkt.tag == 13 {
+            let sigs = parsedSelf((idx + 1)..<blockEnd(after: idx))
+            let certs = sigs.filter { (0x10...0x13).contains($0.signatureType) }
+            let revocation = newest(sigs.filter { $0.signatureType == 0x30 })
+            let document = certificationDocumentChunks(primaryKeyBody: primaryBody, userIDBytes: pkt.body)
+            let ordered = certs.sorted { ($0.creationTime ?? .distantPast) > ($1.creationTime ?? .distantPast) }
+            guard let latestCert = ordered.first,
+                  (revocation?.creationTime ?? .distantPast) < (latestCert.creationTime ?? .distantPast),
+                  let base = ordered.first(where: {
+                      CertificateValidator.verify($0, signerBody: primaryBody, document: document) == .valid
+                  }) else {
+                newCerts.append(nil)
+                continue
+            }
+            newCerts.append(try assembleV6Signature(
+                signer: primarySigner, sigType: base.signatureType, documentHashChunks: document,
+                hashedSubpackets: carriedSubpackets(from: base.hashedSubpackets, creationTime: sigCreation,
+                                                    expirationInterval: keptExpiry(base),
+                                                    embeddedBackSignature: nil, issuerFingerprint: primaryFingerprint),
+                unhashedSubpackets: []))
+        }
+
+        // 3. Subkey bindings, by their order in the ring.
+        // CORE SEAM: the app calls SubkeyEditService.revokedSubkeyPositions here,
+        // which the core does not carry; this file's own reader gives the same set.
+        let revokedSubkeys = revokedSubkeyPositions(packets: pubPackets)
+        var newBindings: [[UInt8]?] = []
+        var passedOver: [String] = []
+        for (idx, pkt) in pubPackets.enumerated() where pkt.tag == 14 {
+            let subBody = pkt.body
+            let document = subkeyBindingDocumentChunks(primaryKeyBody: primaryBody, subkeyBody: subBody)
+            let bindings = parsedSelf((idx + 1)..<blockEnd(after: idx)).filter { $0.signatureType == 0x18 }
+                .sorted { ($0.creationTime ?? .distantPast) > ($1.creationTime ?? .distantPast) }
+            guard !revokedSubkeys.contains(idx),
+                  let base = bindings.first(where: {
+                      CertificateValidator.verify($0, signerBody: primaryBody, document: document) == .valid
+                  }) else {
+                newBindings.append(nil)
+                continue
+            }
+            let subCreation = try OpenPGPPacketParser.parsePublicKeyFields(body: subBody).creationTime
+            if let interval = keptExpiry(base), Double(subCreation) + interval <= now.timeIntervalSince1970 {
+                newBindings.append(nil)   // expired: stays expired
+                continue
+            }
+            let subFP = computeV6Fingerprint(packetBody: subBody)
+            let keyFlags = base.hashedSubpackets.first(where: { $0.type == 27 })?.data.first ?? 0
+            var backSig: [UInt8]? = nil
+            if keyFlags & 0x02 != 0 {
+                guard let subSigner = signingSubkeys[subFP] else {
+                    passedOver.append(subFP.map { String(format: "%02x", $0) }.joined())
+                    newBindings.append(nil)
+                    continue
+                }
+                backSig = try buildV6PrimaryKeyBindingSignature(
+                    subkeySigner: subSigner, primaryKeyBody: primaryBody, subkeyBody: subBody,
+                    subkeyFingerprint: subFP, creationTime: sigCreation)
+            }
+            newBindings.append(try assembleV6Signature(
+                signer: primarySigner, sigType: 0x18, documentHashChunks: document,
+                hashedSubpackets: carriedSubpackets(from: base.hashedSubpackets, creationTime: sigCreation,
+                                                    expirationInterval: keptExpiry(base),
+                                                    embeddedBackSignature: backSig, issuerFingerprint: primaryFingerprint),
+                unhashedSubpackets: []))
+        }
+
+        let userIDsResigned = newCerts.compactMap { $0 }.count
+        let subkeysResigned = newBindings.compactMap { $0 }.count
+        guard newDirect != nil || userIDsResigned > 0 || subkeysResigned > 0 else {
+            return V6RefreshResult(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                                   userIDsResigned: 0, subkeysResigned: 0, passedOver: passedOver)
+        }
+
+        // Splice by ring order: the direct key signature in the primary's
+        // block, each User ID's self-certifications and each subkey's binding
+        // replaced by the one fresh signature, written where the first old one
+        // sat. Third-party certifications and revocations pass through.
+        func splice(_ packets: [ParsedPacket]) -> Data {
+            enum Ctx { case none, primary, uid, subkey, other }
+            var ctx: Ctx = .none
+            var uidOrder = -1
+            var subOrder = -1
+            var wrote = false
+            var out = Data()
+            for pkt in packets {
+                switch pkt.tag {
+                case 6, 5:
+                    ctx = .primary; wrote = false
+                    out.append(buildPacket(tag: pkt.tag, body: Data(pkt.body)))
+                case 13:
+                    ctx = .uid; uidOrder += 1; wrote = false
+                    out.append(buildPacket(tag: 13, body: Data(pkt.body)))
+                case 14, 7:
+                    ctx = .subkey; subOrder += 1; wrote = false
+                    out.append(buildPacket(tag: pkt.tag, body: Data(pkt.body)))
+                case 17:
+                    ctx = .other
+                    out.append(buildPacket(tag: pkt.tag, body: Data(pkt.body)))
+                case 2:
+                    let sig = try? OpenPGPPacketParser.parseSignaturePacket(body: pkt.body)
+                    let own = sig.map { CertificateValidator.issuedBy(primaryBody: primaryBody, $0) } ?? false
+                    let type = sig?.signatureType ?? 0
+                    var fresh: [UInt8]? = nil
+                    if own {
+                        switch ctx {
+                        case .primary where type == 0x1F: fresh = newDirect
+                        case .uid where (0x10...0x13).contains(type):
+                            fresh = uidOrder < newCerts.count ? newCerts[uidOrder] : nil
+                        case .subkey where type == 0x18:
+                            fresh = subOrder < newBindings.count ? newBindings[subOrder] : nil
+                        default: break
+                        }
+                    }
+                    if let fresh {
+                        if !wrote { out.append(buildPacket(tag: 2, body: Data(fresh))) }
+                        wrote = true
+                    } else {
+                        out.append(buildPacket(tag: 2, body: Data(pkt.body)))
+                    }
+                default:
+                    out.append(buildPacket(tag: pkt.tag, body: Data(pkt.body)))
+                }
+            }
+            return out
+        }
+
+        let secretPackets = try OpenPGPPacketParser.parsePackets(data: Array(secretKeyData))
+        return V6RefreshResult(
+            publicKeyData: splice(pubPackets),
+            secretKeyData: splice(secretPackets),
+            userIDsResigned: userIDsResigned,
+            subkeysResigned: subkeysResigned,
+            passedOver: passedOver
+        )
+    }
+
     // MARK: - v6 add-subkey (issue #4 / full v6 management)
 
     struct V6AddSubkeyResult {
@@ -785,6 +1320,39 @@ class V6KeyGenerator {
             switch self {
             case .x25519Encrypt, .mlkem768Encrypt, .mlkem1024Encrypt: return true
             case .ed25519Sign, .mldsa65Sign, .ed25519Auth: return false
+            }
+        }
+
+        // 8.5.0 build 9 (plan 4.2, Android 4.8.0 GranularComposer): the v6
+        // composer as an add and remove list.
+
+        /// What its Add Subkey menu offers: `composable` without the Ed25519
+        /// signing subkey, which every v6 key already has.
+        static var composerMenu: [V6SubkeyKind] { composable.filter { $0 != .ed25519Sign } }
+
+        var isPostQuantum: Bool {
+            switch self {
+            case .mlkem768Encrypt, .mlkem1024Encrypt, .mldsa65Sign: return true
+            case .ed25519Sign, .x25519Encrypt, .ed25519Auth: return false
+            }
+        }
+
+        /// Whether the default X25519 subkey is on while the user has not set
+        /// the switch: off once the list holds a post-quantum encryption
+        /// subkey and nothing classical.
+        static func defaultEncryptionSubkeyOn(chosen: [V6SubkeyKind]) -> Bool {
+            !(chosen.contains { $0.isPostQuantum && $0.isEncryption } && !chosen.contains { !$0.isPostQuantum })
+        }
+
+        /// The Add Subkey type of the same shape, for its name.
+        var subkeyType: ClassicalSubkeyGen.SubkeyType {
+            switch self {
+            case .ed25519Sign: return .v6Ed25519Sign
+            case .x25519Encrypt: return .v6X25519Encrypt
+            case .mlkem768Encrypt: return .v6MLKEM768Encrypt
+            case .mlkem1024Encrypt: return .v6MLKEM1024Encrypt
+            case .mldsa65Sign: return .v6MLDSA65Sign
+            case .ed25519Auth: return .v6Ed25519Auth
             }
         }
     }

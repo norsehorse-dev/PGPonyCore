@@ -189,4 +189,34 @@ enum CompositeKEMService {
                          ecdhPublicKey: ecdhPublicKey,
                          algId: algId)
     }
+
+    /// 8.5.0 build 1 (plan 1.5): composite decapsulation when the ML-KEM half
+    /// was decapsulated elsewhere (the Secure Enclave) and only its 32-octet
+    /// share is in hand. The ECDH half and the combiner are exactly those of
+    /// `decapsulate(mlkemCipherText:...)`.
+    static func decapsulate(mlkemKeyShare: Data,
+                            ecdhCipherText: Data,
+                            ecdhSecretKey: Data,
+                            ecdhPublicKey: Data,
+                            algId: UInt8 = algIdMLKEM768X25519) throws -> Data {
+        guard let suite = CompositeSuite.from(algId: algId) else {
+            throw Failure.ecdh(String(localized: "unknown composite algorithm id \(String(describing: algId))"))
+        }
+        guard mlkemKeyShare.count == MLKEMService.sharedSecretBytes else {
+            throw Failure.badKeySize(field: "mlkemKeyShare", expected: MLKEMService.sharedSecretBytes, got: mlkemKeyShare.count)
+        }
+        guard ecdhCipherText.count == suite.eccKeyBytes else {
+            throw Failure.badKeySize(field: "ecdhCipherText", expected: suite.eccKeyBytes, got: ecdhCipherText.count)
+        }
+        guard ecdhSecretKey.count == suite.eccKeyBytes else {
+            throw Failure.badKeySize(field: "ecdhSecretKey", expected: suite.eccKeyBytes, got: ecdhSecretKey.count)
+        }
+        let X = try agree(suite, secret: ecdhSecretKey, peerPublic: ecdhCipherText)
+        return deriveKEK(mlkemKeyShare: mlkemKeyShare,
+                         ecdhKeyShare: X,
+                         ecdhCipherText: ecdhCipherText,
+                         ecdhPublicKey: ecdhPublicKey,
+                         algId: algId)
+    }
 }
+

@@ -250,6 +250,12 @@ struct CompositeSigningInfo {
     /// info's Curve25519 key is a throwaway that nothing composite reads
     /// (every composite path signs through V6SignatureKey(info)).
     var ed448Seed: [UInt8]? = nil
+    /// 8.5.0 build 1 (plan 1.5): set for a Secure Enclave key. The ML-DSA half
+    /// is then held by the enclave and the EdDSA half is in the key's Keychain
+    /// record: `mldsaSeed` is empty, `ed448Seed` is nil and the info's
+    /// Curve25519 key is a throwaway. V6SignatureKey(info) signs through the
+    /// session, which is the only thing that reads either half.
+    var enclave: EnclaveKeySession? = nil
 
     /// EdDSA secret || ML-DSA seed, the secret packet's material. For the
     /// Ed448 suite the stored Ed448 seed is the EdDSA secret and the argument
@@ -292,6 +298,28 @@ enum CompositeSigner {
         }
         guard edSig.count == suite.eddsaSignatureLength else { throw Failure.badSecret }
         let mlSig = try MLDSAService.sign(message: digest, seed: parts.mldsaSeed, suite: suite)
+        return edSig + mlSig
+    }
+
+    /// 8.5.0 build 1 (plan 1.5): the same signature for a Secure Enclave key.
+    /// The ML-DSA half is made by the enclave; the EdDSA half is signed here
+    /// with the seed from the key's Keychain record. The ML-DSA signature is
+    /// asked for first, so a cancelled Face ID stops before anything is signed.
+    static func sign(suite: CompositeSignSuite, session: EnclaveKeySession, digest: [UInt8]) throws -> [UInt8] {
+        guard session.kind == EnclaveKeyKind(suite: suite) else { throw Failure.badSecret }
+        let mlSig = Array(try session.sign(message: Data(digest)))
+        guard mlSig.count == suite.mldsaSignatureLength else { throw Failure.badSecret }
+        let eddsaSecret = try session.classicalSecret()
+        guard eddsaSecret.count == suite.eddsaSecretLength else { throw Failure.badSecret }
+        let edSig: [UInt8]
+        switch suite {
+        case .mldsa65Ed25519:
+            let ed = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(eddsaSecret))
+            edSig = Array(try ed.signature(for: Data(digest)))
+        case .mldsa87Ed448:
+            edSig = try Ed448.sign(message: digest, seed: eddsaSecret)
+        }
+        guard edSig.count == suite.eddsaSignatureLength else { throw Failure.badSecret }
         return edSig + mlSig
     }
 
@@ -389,6 +417,10 @@ enum CompositeSigVerifier {
 enum V6SignatureKey {
     case ed25519(Curve25519.Signing.PrivateKey)
     case composite(CompositeSignSuite, compositeSecret: [UInt8])
+    /// 8.5.0 build 1 (plan 1.5): a composite key whose ML-DSA half is held by
+    /// the Secure Enclave. Same packets and the same bytes on the wire as
+    /// `.composite`; only where the two halves are signed differs.
+    case enclaveComposite(CompositeSignSuite, EnclaveKeySession)
     /// 8.4.0 build 9 (plan 5l): an RFC 9580 Ed448 key (algorithm 28): SHA-512
     /// with a 32-octet salt, the 114-octet native signature value.
     case ed448(Ed448SigningKey)
@@ -399,6 +431,8 @@ enum V6SignatureKey {
     init(_ info: Ed25519SigningInfo) {
         if let e = info.ed448 {
             self = .ed448(e)
+        } else if let c = info.composite, let session = c.enclave {
+            self = .enclaveComposite(c.suite, session)
         } else if let c = info.composite {
             self = .composite(c.suite, compositeSecret: c.compositeSecret(eddsaSecret: Array(info.privateKey.rawRepresentation)))
         } else {
@@ -410,21 +444,23 @@ enum V6SignatureKey {
         switch self {
         case .ed25519: return 27
         case .composite(let suite, _): return suite.rawValue
+        case .enclaveComposite(let suite, _): return suite.rawValue
         case .ed448: return 28
         }
     }
 
     var isComposite: Bool {
         if case .composite = self { return true }
+        if case .enclaveComposite = self { return true }
         return false
     }
 
-    /// The hash a self-signature by this key uses (document signatures are
-    /// SHA-256 for both; see the builders).
+    /// The hash a self-signature by this key uses (document signatures follow
+    /// `documentHashAlgorithm(preferred:)`).
     var selfSignatureHashAlgorithm: UInt8 {
         switch self {
         case .ed25519: return 10
-        case .composite: return CompositeSignSuite.hashAlgorithm
+        case .composite, .enclaveComposite: return CompositeSignSuite.hashAlgorithm
         case .ed448: return OpenPGP448.signatureHashAlgorithm
         }
     }
@@ -432,8 +468,33 @@ enum V6SignatureKey {
     var selfSignatureSaltLength: Int {
         switch self {
         case .ed25519: return 32
-        case .composite: return CompositeSignSuite.saltLength
+        case .composite, .enclaveComposite: return CompositeSignSuite.saltLength
         case .ed448: return OpenPGP448.v6SaltLength
+        }
+    }
+
+    /// 8.5.0 build 11 (plan 3m, Android 4.8.5 #141): the hash a DOCUMENT
+    /// signature by this key uses. ML-DSA-87 + Ed448 signs with SHA-512 to match
+    /// its strength and ML-DSA-65 + Ed25519 keeps SHA-256, as Android does (RFC
+    /// 9980 5.3.1 asks only for 256 bits or more); Ed448 always uses SHA-512.
+    /// Ed25519 follows `preferred`: the Signature hash setting for a signature
+    /// made on its own, SHA-256 inside an encrypted message.
+    func documentHashAlgorithm(preferred: UInt8 = 8) -> UInt8 {
+        switch self {
+        case .ed25519: return preferred == 10 ? 10 : 8
+        case .composite(let suite, _), .enclaveComposite(let suite, _):
+            return suite == .mldsa87Ed448 ? 10 : 8
+        case .ed448: return OpenPGP448.signatureHashAlgorithm
+        }
+    }
+
+    /// The v6 salt length RFC 9580 Table 23 pairs with `hashAlgorithm`:
+    /// 32 octets for SHA-512 and SHA3-512, 24 for SHA-384, 16 otherwise.
+    static func saltLength(forHash hashAlgorithm: UInt8) -> Int {
+        switch hashAlgorithm {
+        case 10, 14: return 32
+        case 9: return 24
+        default: return 16
         }
     }
 
@@ -441,6 +502,7 @@ enum V6SignatureKey {
         switch self {
         case .ed25519: return 64
         case .composite(let suite, _): return suite.compositeSignatureLength
+        case .enclaveComposite(let suite, _): return suite.compositeSignatureLength
         case .ed448: return 114
         }
     }
@@ -451,6 +513,8 @@ enum V6SignatureKey {
             return Array(try key.signature(for: Data(digest)))
         case .composite(let suite, let secret):
             return try CompositeSigner.sign(suite: suite, compositeSecret: secret, digest: digest)
+        case .enclaveComposite(let suite, let session):
+            return try CompositeSigner.sign(suite: suite, session: session, digest: digest)
         case .ed448(let key):
             return try Ed448.sign(message: digest, seed: key.seed)
         }

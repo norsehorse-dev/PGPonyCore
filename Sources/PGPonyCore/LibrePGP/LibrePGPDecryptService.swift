@@ -17,6 +17,7 @@
 import Foundation
 import CryptoKit
 import CommonCrypto
+import Security
 
 enum LibrePGPDecryptService {
 
@@ -104,6 +105,22 @@ enum LibrePGPDecryptService {
             messageData: Data(messageData),
             sessionKey: sessionKey,
             cipherAlgorithmID: pkesk.sessionKeyAlgo)
+    }
+
+    /// 8.5.0 build 11 (plan 2.2b): the session key for a large file, from
+    /// the PKESK bodies at its head, so its body (SEIPD v1 or tag 20) can
+    /// stream instead of being read whole. Nil when the message names none of
+    /// this key's Kyber subkeys.
+    static func recoverStreamingSessionKey(pkeskBodies: [[UInt8]], secretKeyData: [UInt8],
+                                           passphrase: String?) throws -> (algorithmID: UInt8, sessionKey: [UInt8])? {
+        let pkesks = pkeskBodies.compactMap { try? parsePKESK($0) }
+        for candidate in pkesks {
+            if let key = try extractDecryptionKey(privateKeyData: secretKeyData, passphrase: passphrase,
+                                                  matchKeyID: candidate.keyID) {
+                return (candidate.sessionKeyAlgo, try recoverSessionKey(pkesk: candidate, key: key))
+            }
+        }
+        return nil
     }
 
     // MARK: - Unprotected v5 secret layout
@@ -208,6 +225,20 @@ enum LibrePGPDecryptService {
 
         guard o < body.count else { return nil }
         let usage = body[o]; o += 1
+
+        // 8.5.0 build 11 (Android 4.8.3, and 4.8.5 #140): GnuPG 2.5 writes a
+        // composite secret in gpg-agent's own form behind a GNU S2K (mode
+        // 1003). Read it here, unlocking its ECC half with the passphrase.
+        if GnuCompositeSecret.isGnuBody(body) {
+            let material = try GnuCompositeSecret.unlock(body: body, passphrase: passphrase, suite: suite)
+            return DecryptionKey(
+                keyID: Array(v5fp.prefix(8)),
+                v5Fingerprint: v5fp,
+                eccPublic: eccPoint,
+                eccSecret: material.eccSecret,
+                mlkemSeed: material.mlkemSeed,
+                suite: suite)
+        }
 
         let secretLen = suite.secretBytes               // 96 @768, 120 @1024
         let secret: [UInt8]
@@ -420,5 +451,338 @@ enum LibrePGPDecryptService {
             offset += blockSize
         }
         return plaintext
+    }
+}
+
+// MARK: - 8.5.0 build 11 (Android 4.8.3 and 4.8.5 #140): GnuPG 2.5's own composite secret
+
+/// A LibrePGP composite (algorithm 8) secret subkey as GnuPG 2.5 exports it.
+/// gpg does not write the secret as OpenPGP key material: after the usage
+/// octet comes a GNU-extension S2K (type 101, "GNU", mode 3, which gpg calls
+/// 1003), a 4-octet length and the key as gpg-agent keeps it, a canonical
+/// S-expression:
+///
+///   (composite-key
+///     (protected-private-key (ecc (curve <c>)[(flags djb-tweak)](q <q>)
+///        (protected openpgp-s2k3-ocb-aes ((sha1 <salt8> <count>) <nonce12>) <ct>)
+///        (protected-at <ts>)))
+///     (private-key (<kyber> (p <p>)(s <s>)[(seed <seed64>)])))
+///
+/// Only the ECC half is encrypted (AES-128-OCB, the key from an iterated and
+/// salted SHA-1 S2K, the ecc list without its protected element as associated
+/// data). An unprotected key has (private-key (ecc ... (d <d>))). libgcrypt
+/// keeps a Curve25519 secret flagged djb-tweak big-endian, as the OpenPGP MPI
+/// has it; X25519 wants it little-endian, so a flagged one is reversed. The
+/// packet is kept as gpg wrote it, so it goes back to gpg octet for octet.
+/// PGPony for Android stores the same packet with eight zero octets before the
+/// length and two after the S-expression (Bouncy Castle's layout); both read.
+enum GnuCompositeSecret {
+
+    private static let gnuHeader: [UInt8] = [0xFF, 0x07, 0x00, 0x65, 0x00, 0x47, 0x4E, 0x55, 0x03]
+    private static let protection = "openpgp-s2k3-ocb-aes"
+    /// The S2K count PGPony writes, as Android's LibrePGPGnuSecretExport.
+    private static let s2kCount = 106_521_600
+    /// The most SHA-1 input a key may ask for before its passphrase is tried.
+    private static let maxS2KCount = 1_000_000_000
+    private static let maxDepth = 12
+
+    struct Material {
+        let eccSecret: [UInt8]
+        let mlkemSeed: [UInt8]
+    }
+
+    private struct Region {
+        let android: Bool
+        let secretStart: Int
+        let sexpStart: Int
+        let sexpLength: Int
+    }
+
+    // MARK: Recognising the packet
+
+    private static func u32(_ b: [UInt8], _ o: Int) -> Int {
+        Int(b[o]) << 24 | Int(b[o + 1]) << 16 | Int(b[o + 2]) << 8 | Int(b[o + 3])
+    }
+
+    private static func region(_ body: [UInt8]) -> Region? {
+        guard body.count > 10, body[0] == 5, body[5] == 8 else { return nil }
+        let keyMaterial = u32(body, 6)
+        guard keyMaterial >= 0, keyMaterial <= body.count - 10 else { return nil }
+        let s = 10 + keyMaterial
+        let n = body.count - s
+        guard n >= gnuHeader.count + 4, Array(body[s..<(s + gnuHeader.count)]) == gnuHeader else { return nil }
+        if u32(body, s + gnuHeader.count) == n - gnuHeader.count - 4 {
+            return Region(android: false, secretStart: s, sexpStart: s + gnuHeader.count + 4,
+                          sexpLength: n - gnuHeader.count - 4)
+        }
+        let padded = gnuHeader.count + 8 + 4
+        guard n >= padded + 2 else { return nil }
+        let count = u32(body, s + gnuHeader.count + 8)
+        guard count >= 0, count == n - padded - 2 || count == n - padded,
+              body[(s + gnuHeader.count)..<(s + gnuHeader.count + 8)].allSatisfy({ $0 == 0 }),
+              body[body.count - 1] == 0, body[body.count - 2] == 0 else { return nil }
+        return Region(android: true, secretStart: s, sexpStart: s + padded, sexpLength: n - padded - 2)
+    }
+
+    /// True when the secret key packet `body` holds gpg's S-expression.
+    static func isGnuBody(_ body: [UInt8]) -> Bool { region(body) != nil }
+
+    // MARK: Unlocking
+
+    /// The ECC scalar (in the byte order the rest of this file uses) and the
+    /// 64-octet ML-KEM seed of the gpg composite subkey `body`.
+    static func unlock(body: [UInt8], passphrase: String?, suite: LibrePGPSuite) throws -> Material {
+        guard let r = region(body) else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+        let root = try SExp.parse(body, from: r.sexpStart, to: r.sexpStart + r.sexpLength)
+        let parts = try Parts(root)
+        let stored = try normalize(try eccScalar(parts, passphrase: passphrase), suite: suite)
+        let ecc = parts.isDjbTweak ? Array(stored.reversed()) : stored
+        guard parts.kyberPart.head == "private-key" else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+        // CryptoKit's ML-KEM takes the seed; gpg 2.5.24 and later write it.
+        guard let seed = parts.kyber.child("seed")?.value(at: 1), seed.count == 64 else {
+            throw LibrePGPDecryptService.Failure.foreignSecretFormat
+        }
+        return Material(eccSecret: ecc, mlkemSeed: seed)
+    }
+
+    private struct Parts {
+        let root: SExp
+        let eccPart: SExp
+        let ecc: SExp
+        let kyberPart: SExp
+        let kyber: SExp
+
+        var isProtected: Bool { eccPart.head == "protected-private-key" }
+        var isDjbTweak: Bool {
+            ecc.child("flags")?.children.dropFirst().contains { $0.isAtom && $0.text == "djb-tweak" } == true
+        }
+
+        init(_ root: SExp) throws {
+            guard root.head == "composite-key" else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+            var eccPart: SExp?
+            var kyberPart: SExp?
+            for part in root.children.dropFirst() where !part.isAtom {
+                guard part.head == "private-key" || part.head == "protected-private-key",
+                      part.children.count > 1, !part.children[1].isAtom, let alg = part.children[1].head else { continue }
+                if alg == "ecc" { eccPart = part } else if alg.hasPrefix("kyber") { kyberPart = part }
+            }
+            guard let eccPart, let kyberPart else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+            self.root = root
+            self.eccPart = eccPart
+            self.ecc = eccPart.children[1]
+            self.kyberPart = kyberPart
+            self.kyber = kyberPart.children[1]
+        }
+    }
+
+    private static func eccScalar(_ parts: Parts, passphrase: String?) throws -> [UInt8] {
+        guard parts.isProtected else {
+            guard let d = parts.ecc.child("d")?.value(at: 1) else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+            return d
+        }
+        guard let passphrase, !passphrase.isEmpty else { throw LibrePGPDecryptService.Failure.passphraseRequired }
+        guard let prot = parts.ecc.child("protected"), prot.children.count > 3,
+              prot.children[1].isAtom, prot.children[1].text == protection,
+              !prot.children[2].isAtom else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+        let params = prot.children[2]
+        guard let s2k = params.children.first, !s2k.isAtom, s2k.head == "sha1",
+              let salt = s2k.value(at: 1), s2k.children.count > 2, s2k.children[2].isAtom,
+              let countText = s2k.children[2].text, let count = Int(countText), count >= 0, count <= maxS2KCount,
+              let nonce = params.value(at: 1), let ct = prot.value(at: 3) else {
+            throw LibrePGPDecryptService.Failure.foreignSecretFormat
+        }
+        // The associated data is the ecc list without its protected element.
+        var aad: [UInt8] = [0x28]
+        for c in parts.ecc.children where c.start != prot.start { aad += c.bytes }
+        aad.append(0x29)
+        let key = s2kSHA1(passphrase: Array(passphrase.utf8), salt: salt, count: count, keyLength: 16)
+        let plain: [UInt8]
+        do {
+            plain = try AEADService.decryptWithAppendedTag(data: ct, key: key, nonce: nonce,
+                                                           aeadAlgo: AEADService.ocbAlgoID, associatedData: aad)
+        } catch {
+            throw LibrePGPDecryptService.Failure.invalidPassphrase
+        }
+        let inner = try SExp.parse(plain, from: 0, to: plain.count)
+        guard let d = inner.find("d", depth: 0)?.value(at: 1) else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+        return d
+    }
+
+    /// A Weierstrass scalar is an MPI (leading zeros come and go); a
+    /// Montgomery one is a fixed-length string.
+    private static func normalize(_ d: [UInt8], suite: LibrePGPSuite) throws -> [UInt8] {
+        let length = suite.eccKeyBytes
+        if d.count == length { return d }
+        guard suite.brainpoolCurve != nil else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+        if d.count > length {
+            let extra = d.count - length
+            guard d.prefix(extra).allSatisfy({ $0 == 0 }) else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+            return Array(d.suffix(length))
+        }
+        return [UInt8](repeating: 0, count: length - d.count) + d
+    }
+
+    /// gpg-agent's key: iterated and salted SHA-1 (RFC 4880 type 3) over
+    /// `count` octets of salt || passphrase, at least one whole pass.
+    static func s2kSHA1(passphrase: [UInt8], salt: [UInt8], count: Int, keyLength: Int) -> [UInt8] {
+        let unit = salt + passphrase
+        var hasher = Insecure.SHA1()
+        var remaining = max(count, unit.count)
+        if !unit.isEmpty {
+            var chunk: [UInt8] = []
+            chunk.reserveCapacity(max(unit.count, 65_536))
+            while chunk.count + unit.count <= 65_536 { chunk += unit }
+            if chunk.isEmpty { chunk = unit }
+            while remaining >= chunk.count {
+                hasher.update(data: chunk)
+                remaining -= chunk.count
+            }
+            if remaining > 0 { hasher.update(data: chunk[0..<remaining]) }
+        }
+        return Array(Array(hasher.finalize()).prefix(keyLength))
+    }
+
+    // MARK: Changing the passphrase
+
+    /// The gpg composite subkey `body` with its ECC half under `new` (nil for
+    /// none), opened with `old` first when it is protected; the ML-KEM half and
+    /// the rest of the S-expression are kept octet for octet, and the packet
+    /// keeps its layout. Nil for any other packet, or when there is nothing to
+    /// change (protected with no `old`, or unprotected and staying so). Throws
+    /// invalidPassphrase when `old` does not open it.
+    static func reprotect(body: [UInt8], old: String?, new: String?) throws -> [UInt8]? {
+        guard let r = region(body) else { return nil }
+        let parts = try Parts(try SExp.parse(body, from: r.sexpStart, to: r.sexpStart + r.sexpLength))
+        if parts.isProtected && (old == nil || old?.isEmpty == true) { return nil }
+        if !parts.isProtected && (new == nil || new?.isEmpty == true) { return nil }
+        let d = try eccScalar(parts, passphrase: parts.isProtected ? old : nil)
+
+        let kept = parts.ecc.children.filter { c in
+            c.isAtom || (c.head != "d" && c.head != "protected" && c.head != "protected-at")
+        }
+        var newEccPart: [UInt8] = [0x28]
+        if let new, !new.isEmpty {
+            var salt = [UInt8](repeating: 0, count: 8)
+            var nonce = [UInt8](repeating: 0, count: 12)
+            _ = SecRandomCopyBytes(kSecRandomDefault, salt.count, &salt)
+            _ = SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "UTC")
+            formatter.dateFormat = "yyyyMMdd'T'HHmmss"
+            let protectedAt: [UInt8] = [0x28] + SExp.atom("protected-at") + SExp.atom(Array(formatter.string(from: Date()).utf8)) + [0x29]
+            let aad: [UInt8] = [0x28] + kept.flatMap(\.bytes) + protectedAt + [0x29]
+            let plain: [UInt8] = [0x28, 0x28, 0x28] + SExp.atom("d") + SExp.atom(d) + [0x29, 0x29, 0x29]
+            let key = s2kSHA1(passphrase: Array(new.utf8), salt: salt, count: s2kCount, keyLength: 16)
+            let sealed = try AEADService.encrypt(plaintext: plain, key: key, nonce: nonce,
+                                                 aeadAlgo: AEADService.ocbAlgoID, associatedData: aad)
+            newEccPart += SExp.atom("protected-private-key")
+            newEccPart.append(0x28)
+            for c in kept { newEccPart += c.bytes }
+            newEccPart += [0x28] + SExp.atom("protected") + SExp.atom(protection)
+            newEccPart += [0x28, 0x28] + SExp.atom("sha1") + SExp.atom(salt) + SExp.atom(String(s2kCount)) + [0x29]
+            newEccPart += SExp.atom(nonce) + [0x29]
+            newEccPart += SExp.atom(sealed.ciphertext + sealed.tag) + [0x29]
+            newEccPart += protectedAt
+            newEccPart.append(0x29)
+        } else {
+            newEccPart += SExp.atom("private-key")
+            newEccPart.append(0x28)
+            for c in kept { newEccPart += c.bytes }
+            newEccPart += [0x28] + SExp.atom("d") + SExp.atom(d) + [0x29]
+            newEccPart.append(0x29)
+        }
+        newEccPart.append(0x29)
+
+        var sexp: [UInt8] = [0x28]
+        for c in parts.root.children { sexp += c.start == parts.eccPart.start ? newEccPart : c.bytes }
+        sexp.append(0x29)
+
+        var out = Array(body[0..<r.secretStart]) + gnuHeader
+        if r.android { out += [UInt8](repeating: 0, count: 8) }
+        out += [UInt8((sexp.count >> 24) & 0xFF), UInt8((sexp.count >> 16) & 0xFF),
+                UInt8((sexp.count >> 8) & 0xFF), UInt8(sexp.count & 0xFF)]
+        out += sexp
+        if r.android { out += [0, 0] }
+        return out
+    }
+
+    // MARK: Canonical S-expressions
+
+    /// One element of a canonical S-expression, as a range of its source.
+    fileprivate struct SExp {
+        let source: [UInt8]
+        let start: Int
+        let end: Int
+        let isAtom: Bool
+        let valueStart: Int
+        let children: [SExp]
+
+        /// The element as it stands in the source, length prefix or parentheses included.
+        var bytes: [UInt8] { Array(source[start..<end]) }
+        var value: [UInt8] { Array(source[valueStart..<end]) }
+        var text: String? {
+            guard isAtom, end - valueStart <= 64 else { return nil }
+            return String(bytes: source[valueStart..<end], encoding: .ascii)
+        }
+        /// The first atom of a list, as text.
+        var head: String? { isAtom ? nil : children.first?.text }
+        func child(_ name: String) -> SExp? { children.first { !$0.isAtom && $0.head == name } }
+        func value(at i: Int) -> [UInt8]? {
+            guard !isAtom, i < children.count, children[i].isAtom else { return nil }
+            return children[i].value
+        }
+        func find(_ name: String, depth: Int) -> SExp? {
+            guard !isAtom, depth <= GnuCompositeSecret.maxDepth else { return nil }
+            if head == name { return self }
+            for c in children { if let f = c.find(name, depth: depth + 1) { return f } }
+            return nil
+        }
+
+        static func atom(_ text: String) -> [UInt8] { atom(Array(text.utf8)) }
+        static func atom(_ bytes: [UInt8]) -> [UInt8] { Array(String(bytes.count).utf8) + [0x3A] + bytes }
+
+        /// The one list that fills `source` from `from` to `to`.
+        static func parse(_ source: [UInt8], from: Int, to: Int) throws -> SExp {
+            guard from < to, to <= source.count, source[from] == 0x28 else {
+                throw LibrePGPDecryptService.Failure.foreignSecretFormat
+            }
+            let node = try parseList(source, from: from, to: to, depth: 0)
+            guard node.end == to else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+            return node
+        }
+
+        private static func parseList(_ source: [UInt8], from: Int, to: Int, depth: Int) throws -> SExp {
+            guard depth <= GnuCompositeSecret.maxDepth else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+            var i = from + 1
+            var children: [SExp] = []
+            while true {
+                guard i < to else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+                let c = source[i]
+                if c == 0x29 {
+                    return SExp(source: source, start: from, end: i + 1, isAtom: false, valueStart: from, children: children)
+                }
+                if c == 0x28 {
+                    let child = try parseList(source, from: i, to: to, depth: depth + 1)
+                    children.append(child)
+                    i = child.end
+                    continue
+                }
+                var n = 0
+                var digits = 0
+                while i < to, source[i] >= 0x30, source[i] <= 0x39 {
+                    n = n * 10 + Int(source[i] - 0x30)
+                    digits += 1
+                    i += 1
+                    guard digits <= 7 else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+                }
+                guard digits > 0, i < to, source[i] == 0x3A else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+                let valueStart = i + 1
+                guard n <= to - valueStart else { throw LibrePGPDecryptService.Failure.foreignSecretFormat }
+                children.append(SExp(source: source, start: valueStart - digits - 1, end: valueStart + n,
+                                     isAtom: true, valueStart: valueStart, children: []))
+                i = valueStart + n
+            }
+        }
     }
 }

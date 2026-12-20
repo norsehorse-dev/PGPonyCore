@@ -1008,6 +1008,119 @@ final class OpenPGPCardService {
         return nil
     }
 
+    // MARK: - Decipher through the authentication slot (8.5.0 build 12, Android 4.8.0, #108)
+    //
+    // A message from GnuPG 2.4.1 or later also goes to the recipient's ADSKs,
+    // and a user may keep an ADSK in a card's authentication slot.
+    // PSO:DECIPHER always uses key 2, the decryption key, unless MANAGE
+    // SECURITY ENVIRONMENT (00 22 41 B8 03 83 01 03) selects key 3 first.
+    // OpenPGP card 3.3 added that; the tenth octet of Extended Capabilities
+    // (DO C0) says whether a card has it.
+
+    /// What the card holds for PSO:DECIPHER: the fingerprints in its
+    /// decryption and authentication slots (empty when the slot is), and
+    /// whether MSE can point the operation at the authentication key.
+    struct DecipherSlots: Equatable {
+        var decryption: [UInt8]
+        var authentication: [UInt8]
+        var mseSupported: Bool
+    }
+
+    enum DecipherSlot: Equatable {
+        case decryption
+        case authentication
+    }
+
+    struct AuthenticationSlotNeedsMSE: LocalizedError {
+        var errorDescription: String? {
+            String(localized: "This message is for the key in this hardware key's authentication slot, and this hardware key cannot decrypt with that slot. It needs an OpenPGP card 3.3 or later.")
+        }
+    }
+
+    /// OpenPGP card 3.4, 4.4.3.7: on a 3.3 or later card the tenth octet of C0
+    /// is the MSE flag. On a 2.x card the same octet is part of a length, so
+    /// the version is checked first.
+    nonisolated static func mseSupported(aid: [UInt8], extendedCapabilities: [UInt8]) -> Bool {
+        guard aid.count >= 8 else { return false }
+        let version = (Int(aid[6]) << 8) | Int(aid[7])
+        guard version >= 0x0303, extendedCapabilities.count >= 10 else { return false }
+        return extendedCapabilities[9] & 0x01 != 0
+    }
+
+    /// The slot a packet addressed to `fingerprint` opens with: the
+    /// decryption slot when it holds that key, or when nothing is known (as
+    /// before this build); the authentication slot when it holds the key and
+    /// the card has MSE; an error when it holds the key and the card has not.
+    nonisolated static func decipherSlot(for fingerprint: [UInt8], slots: DecipherSlots?) throws -> DecipherSlot {
+        guard let slots, !fingerprint.isEmpty else { return .decryption }
+        if slots.decryption == fingerprint { return .decryption }
+        if slots.authentication == fingerprint {
+            guard slots.mseSupported else { throw AuthenticationSlotNeedsMSE() }
+            return .authentication
+        }
+        return .decryption
+    }
+
+    /// Reads the slots from the application related data (DO 6E). Nil when
+    /// the card will not say, which leaves every decrypt on the decryption
+    /// slot as before.
+    func readDecipherSlots() async -> DecipherSlots? {
+        let apdu = APDU(
+            instructionClass: 0x00, instructionCode: 0xCA,
+            p1Parameter: 0x00, p2Parameter: 0x6E,
+            data: Data(), expectedResponseLength: 256
+        )
+        guard let (data, sw1, sw2) = try? await transmit(apdu), sw1 == 0x90, sw2 == 0x00,
+              let fingerprints = BERTLV.find(0x00C5, in: data), fingerprints.count >= 60 else { return nil }
+        func slot(_ range: Range<Int>) -> [UInt8] {
+            let bytes = Array(fingerprints[range])
+            return bytes.contains(where: { $0 != 0 }) ? bytes : []
+        }
+        return DecipherSlots(
+            decryption: slot(20..<40),
+            authentication: slot(40..<60),
+            mseSupported: Self.mseSupported(aid: BERTLV.find(0x4F, in: data) ?? [],
+                                            extendedCapabilities: BERTLV.find(0x00C0, in: data) ?? []))
+    }
+
+    /// MSE SET for the confidentiality template: key reference 2 (decryption)
+    /// or 3 (authentication). The card answers with a status word only.
+    private func setDecipherKey(_ reference: UInt8) async throws {
+        let apdu = APDU(
+            instructionClass: 0x00, instructionCode: 0x22,
+            p1Parameter: 0x41, p2Parameter: 0xB8,
+            data: Data([0x83, 0x01, reference]), expectedResponseLength: -1
+        )
+        let (_, sw1, sw2) = try await transmit(apdu)
+        guard sw1 == 0x90, sw2 == 0x00 else { throw OpenPGPCardError.unexpectedStatus(sw1, sw2) }
+    }
+
+    /// Run one PSO:DECIPHER with the key in `slot`. For the authentication
+    /// slot the reference goes back to key 2 afterwards whatever happened, so
+    /// a later decrypt in the same session uses the decryption key again. A
+    /// failed restore is not reported: the operation's own outcome is what
+    /// the user needs, and the card drops the setting on the next SELECT.
+    private func withDecipherKey<T>(_ slot: DecipherSlot, _ operation: () async throws -> T) async throws -> T {
+        guard slot == .authentication else { return try await operation() }
+        try await setDecipherKey(0x03)
+        do {
+            let result = try await operation()
+            try? await setDecipherKey(0x02)
+            return result
+        } catch {
+            try? await setDecipherKey(0x02)
+            throw error
+        }
+    }
+
+    func decipher(ephemeralPoint: [UInt8], slot: DecipherSlot) async throws -> [UInt8] {
+        try await withDecipherKey(slot) { try await decipher(ephemeralPoint: ephemeralPoint) }
+    }
+
+    func decipherRSA(cryptogram: [UInt8], modulusLength: Int, slot: DecipherSlot) async throws -> [UInt8] {
+        try await withDecipherKey(slot) { try await decipherRSA(cryptogram: cryptogram, modulusLength: modulusLength) }
+    }
+
     /// PSO:DECIPHER for a Curve25519 (cv25519) ECDH key. Assumes PW1 (mode
     /// `.confidentiality`) is already verified. `ephemeralPoint` is the sender's
     /// ephemeral public point; a leading 0x40 native-format prefix is stripped so

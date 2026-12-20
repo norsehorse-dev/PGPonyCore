@@ -161,6 +161,18 @@ enum ClassicalSubkeyGen {
             }
         }
 
+        /// 8.5.0 build 10 (plan 2e): the Secure Enclave kind that can hold
+        /// this type's post-quantum half; nil for a type it cannot hold.
+        var enclaveKind: EnclaveKeyKind? {
+            switch self {
+            case .v6MLKEM768Encrypt: return .mlkem768
+            case .v6MLKEM1024Encrypt: return .mlkem1024
+            case .v6MLDSA65Sign: return .mldsa65
+            case .v6MLDSA87Sign: return .mldsa87
+            default: return nil
+            }
+        }
+
         var isPostQuantum: Bool {
             switch self {
             case .v6MLKEM768Encrypt, .v6MLKEM1024Encrypt, .v6MLDSA65Sign, .v4MLKEM768Encrypt, .v6MLDSA87Sign: return true
@@ -254,6 +266,162 @@ enum ClassicalSubkeyGen {
                 return (e as? LocalizedError)?.errorDescription ?? e.localizedDescription
             }
         }
+    }
+
+    // MARK: - 8.5.0 build 5 (plan 4.2): composing a v4 key at generation
+
+    /// The subkeys Generate Key's composer offers under a v4 primary of
+    /// `primary` (Android 4.8.0's composer, as far as this build goes): the
+    /// classical v4 set under Ed25519 and RSA, and the ML-KEM-768 subkey
+    /// under Ed25519 only. Empty for a primary the composer cannot build on.
+    static func composerTypes(forPrimary primary: KeyAlgorithm) -> [SubkeyType] {
+        let classical: [SubkeyType] = [.ed25519Sign, .cv25519Encrypt, .ed25519Auth,
+                                       .rsa2048Sign, .rsa2048Encrypt, .rsa2048Auth,
+                                       .rsa4096Sign, .rsa4096Encrypt, .rsa4096Auth]
+        if primary == .ed25519 { return classical + [.v4MLKEM768Encrypt] }
+        if primary.isRSA { return classical }
+        return []
+    }
+
+    /// Whether `type` can be added to a composed key that already has
+    /// `chosen`: the ML-KEM-768 subkey goes on once (as on Android).
+    static func composerAllows(_ type: SubkeyType, after chosen: [SubkeyType]) -> Bool {
+        type != .v4MLKEM768Encrypt || !chosen.contains(.v4MLKEM768Encrypt)
+    }
+
+    // MARK: - 8.5.0 build 9 (plan 4.2, rest): Android 4.8.0's composer rules
+
+    /// The subkeys `chosen` keeps under a newly picked `primary`, and those it
+    /// drops (ML-KEM-768 under RSA, a second ML-KEM-768). A primary the
+    /// composer does not build on keeps the list for when one it does is
+    /// picked again, as on Android (GranularComposer.keptFor).
+    static func composerKept(forPrimary primary: KeyAlgorithm, chosen: [SubkeyType]) -> (kept: [SubkeyType], dropped: [SubkeyType]) {
+        let allowed = composerTypes(forPrimary: primary)
+        guard !allowed.isEmpty else { return (chosen, []) }
+        var kept: [SubkeyType] = []
+        var dropped: [SubkeyType] = []
+        for type in chosen {
+            if allowed.contains(type) && composerAllows(type, after: kept) { kept.append(type) } else { dropped.append(type) }
+        }
+        return (kept, dropped)
+    }
+
+    /// Whether the default encryption subkey is on while the user has not
+    /// set the switch: off once the list holds a post-quantum encryption
+    /// subkey and nothing classical (GranularComposer.defaultEncryptionSubkey).
+    static func defaultEncryptionSubkeyOn(chosen: [SubkeyType]) -> Bool {
+        !(chosen.contains { $0.isPostQuantum && !$0.isSign } && !chosen.contains { !$0.isPostQuantum })
+    }
+
+    /// The encryption subkey a plain key of `primary` gets, for the switch's
+    /// caption: Curve25519 under Ed25519, RSA of the primary's size under RSA
+    /// 2048 and 4096 (`resizeGeneratedEncryptionSubkey`). Nil where Add Subkey
+    /// has no name for it (RSA 3072 and 8192 keep ObjectivePGP's 3072).
+    static func defaultEncryptionType(forPrimary primary: KeyAlgorithm) -> SubkeyType? {
+        switch primary {
+        case .ed25519: return .cv25519Encrypt
+        case .rsa2048: return .rsa2048Encrypt
+        case .rsa4096: return .rsa4096Encrypt
+        default: return nil
+        }
+    }
+
+    /// The signing subkey "Primary certifies only" adds when the list has
+    /// none: the primary's type (RSA 4096 for RSA sizes Add Subkey does not
+    /// make).
+    static func certifyOnlySigningType(forPrimary primary: KeyAlgorithm) -> SubkeyType? {
+        switch primary {
+        case .ed25519: return .ed25519Sign
+        case .rsa2048: return .rsa2048Sign
+        case .rsa3072, .rsa4096, .rsa8192: return .rsa4096Sign
+        default: return nil
+        }
+    }
+
+    /// 8.5.0 build 10 (Android 4.8.0): the authentication subkey a v4 key of
+    /// `primary` is offered: RSA of the primary's size (4096 for 3072 and
+    /// 8192, which Add Subkey does not make), Ed25519 for Ed25519. Nil when
+    /// the primary's type is not known, and every authentication type stays.
+    /// 8.5.0 build 12 (Android 4.8.0): Add Subkey offers the v4 ML-KEM-768
+    /// subkey under an Ed25519 primary only, as the composer does. A key with
+    /// one is labelled and routed as an Ed25519 key with a post-quantum
+    /// subkey (signing included), which an RSA primary is not.
+    static func offersMLKEM768(underPrimary primary: KeyAlgorithm?) -> Bool {
+        !(primary?.isRSA ?? false)
+    }
+
+    static func authenticationType(forPrimary primary: KeyAlgorithm?) -> SubkeyType? {
+        switch primary {
+        case .ed25519?: return .ed25519Auth
+        case .rsa2048?: return .rsa2048Auth
+        case .rsa3072?, .rsa4096?, .rsa8192?: return .rsa4096Auth
+        default: return nil
+        }
+    }
+
+    /// The signing subkey added for "Primary certifies only", or nil when the
+    /// switch is off or `chosen` already has a signing subkey.
+    static func addedSigningSubkey(forPrimary primary: KeyAlgorithm, certifyOnly: Bool, chosen: [SubkeyType]) -> SubkeyType? {
+        guard certifyOnly, !chosen.contains(where: \.isSign) else { return nil }
+        return certifyOnlySigningType(forPrimary: primary)
+    }
+
+    struct Composed {
+        let publicKeyData: Data
+        let secretKeyData: Data
+        let armoredPublicKey: String
+        let armoredPrivateKey: String
+    }
+
+    /// A freshly generated v4 key (`publicKeyData`, `secretKeyData`) with its
+    /// default subkeys kept or removed and `subkeys` added in order, each
+    /// bound by the primary with `expirationInterval` and protected like the
+    /// rest of the key. Blob based, so it runs before anything is stored.
+    static func compose(
+        publicKeyData: Data,
+        secretKeyData: Data,
+        includeDefaultEncryptionSubkey: Bool,
+        subkeys: [SubkeyType],
+        expirationInterval: TimeInterval?,
+        passphrase: String?
+    ) throws -> Composed {
+        var publicData = publicKeyData
+        var secretData = secretKeyData
+        if !includeDefaultEncryptionSubkey {
+            publicData = try removingAllSubkeys(publicData)
+            secretData = try removingAllSubkeys(secretData)
+        }
+        for type in subkeys {
+            let grown = try addSubkey(publicKeyData: publicData, secretKeyData: secretData, type: type,
+                                      expirationInterval: expirationInterval, passphrase: passphrase)
+            publicData = grown.publicKeyData
+            secretData = grown.secretKeyData
+        }
+        return Composed(publicKeyData: publicData, secretKeyData: secretData,
+                        armoredPublicKey: armorPublicKeyBlock(Array(publicData)),
+                        armoredPrivateKey: armorBlock(Array(secretData), label: "PGP PRIVATE KEY BLOCK"))
+    }
+
+    /// The ring without its subkeys and the signatures that follow each one.
+    /// A new key's only subkey is the default encryption subkey.
+    private static func removingAllSubkeys(_ data: Data) throws -> Data {
+        var out = Data()
+        var skipping = false
+        for p in try OpenPGPPacketParser.parsePackets(data: Array(data)) {
+            switch p.tag {
+            case 5, 6, 13, 17: skipping = false
+            case 7, 14: skipping = true
+            default: break
+            }
+            if !skipping { out.append(buildPacket(tag: p.tag, body: p.body)) }
+        }
+        return out
+    }
+
+    private static func armorBlock(_ data: [UInt8], label: String) -> String {
+        let b64 = Data(data).base64EncodedString(options: .lineLength76Characters)
+        let crc = Data(crc24(data)).base64EncodedString()
+        return "-----BEGIN \(label)-----\n\n\(b64)\n=\(crc)\n-----END \(label)-----\n"
     }
 
     // MARK: - Entry point (blob based, so tests need no Keychain)
@@ -364,6 +532,56 @@ enum ClassicalSubkeyGen {
             subkeyFingerprintHex: subkeyFingerprint.map { String(format: "%02x", $0) }.joined(),
             capabilities: type.capabilities
         )
+    }
+
+    // MARK: - The encryption subkey of a generated RSA key (8.4.1 build 4, plan 3d)
+
+    /// ObjectivePGP 1.0.0's PGPKeyGenerator gives every RSA key it makes an
+    /// RSA 3072 encryption subkey, whatever size the primary is
+    /// (`addSubKeyTo:passphrase:` hardcodes 3072). So an RSA 2048 key could
+    /// not fill a 2048-only card's decryption slot (a YubiKey NEO), and an
+    /// RSA 4096 key encrypted to 3072 bits. This replaces that subkey and its
+    /// binding with an RSA encryption subkey of `bits`, made the way Add
+    /// Subkey makes one. The primary, its User ID and its self-signature keep
+    /// their bodies, so the fingerprint does not change. The rings come back
+    /// unchanged when there is nothing to replace: not exactly one subkey, a
+    /// subkey that is not RSA, one already of `bits`, or a size Add Subkey
+    /// does not make.
+    static func resizeGeneratedEncryptionSubkey(
+        publicKeyData: Data,
+        secretKeyData: Data,
+        bits: Int,
+        passphrase: String?
+    ) throws -> (publicKeyData: Data, secretKeyData: Data) {
+        let unchanged = (publicKeyData, secretKeyData)
+        let type: SubkeyType
+        switch bits {
+        case 2048: type = .rsa2048Encrypt
+        case 4096: type = .rsa4096Encrypt
+        default: return unchanged
+        }
+        let pub = try OpenPGPPacketParser.parsePackets(data: Array(publicKeyData))
+        let sec = try OpenPGPPacketParser.parsePackets(data: Array(secretKeyData))
+        guard pub.filter({ $0.tag == 14 }).count == 1, sec.filter({ $0.tag == 7 }).count == 1,
+              let pubCut = pub.firstIndex(where: { $0.tag == 14 }),
+              let secCut = sec.firstIndex(where: { $0.tag == 7 }) else { return unchanged }
+        // A v4 key body: version, creation time (4), algorithm, then the
+        // modulus MPI, whose first two octets are its length in bits.
+        let subkey = pub[pubCut].body
+        guard subkey.count > 8, subkey[0] == 4, subkey[5] == 1 || subkey[5] == 2 else { return unchanged }
+        guard (Int(subkey[6]) << 8 | Int(subkey[7])) != bits else { return unchanged }
+
+        func ring(_ packets: ArraySlice<ParsedPacket>) -> Data {
+            packets.reduce(into: Data()) { $0.append(buildPacket(tag: $1.tag, body: $1.body)) }
+        }
+        let result = try addSubkey(
+            publicKeyData: ring(pub[..<pubCut]),
+            secretKeyData: ring(sec[..<secCut]),
+            type: type,
+            expirationInterval: nil,
+            passphrase: passphrase
+        )
+        return (result.publicKeyData, result.secretKeyData)
     }
 
     // MARK: - Under a LibrePGP v5 Ed448 primary (8.4.0 build 10, plan 5m)

@@ -611,21 +611,26 @@ class OpenPGPPacketBuilder {
                 // version (v5 hashes this literal packet's metadata).
                 innerPackets = try OpenPGP448.inlineSigned(key: ed448, literalPacket: literalPacket, data: plaintext)
             } else if signer.fingerprint.count == 32 {
-                var sigSalt = [UInt8](repeating: 0, count: 16)
-                guard SecRandomCopyBytes(kSecRandomDefault, sigSalt.count, &sigSalt) == errSecSuccess else {
-                    throw PacketBuilderError.sessionKeyGenerationFailed
-                }
                 let fp = Array(signer.fingerprint.prefix(32))
                 // 8.3.0 (4.1): a composite ML-DSA + EdDSA primary signs here
                 // too; the algorithm octet and signature come from the signer.
+                // 8.5.0 build 11 (plan 3m): its hash too, and the salt length
+                // that goes with it (32 octets for ML-DSA-87's SHA-512).
                 let v6Signer = V6SignatureKey(signer)
+                let sigHash = v6Signer.documentHashAlgorithm()
+                var sigSalt = [UInt8](repeating: 0, count: V6SignatureKey.saltLength(forHash: sigHash))
+                guard SecRandomCopyBytes(kSecRandomDefault, sigSalt.count, &sigSalt) == errSecSuccess else {
+                    throw PacketBuilderError.sessionKeyGenerationFailed
+                }
                 let onePassSig = buildOnePassSignaturePacketV6(sigType: 0x00, salt: sigSalt, fingerprint: fp,
-                                                               pubAlgo: v6Signer.publicKeyAlgorithm)
+                                                               pubAlgo: v6Signer.publicKeyAlgorithm,
+                                                               hashAlgorithm: sigHash)
                 let signaturePacket = try buildBinarySignaturePacketV6(
                     signer: v6Signer,
                     fingerprint: fp,
                     literalBody: plaintext,
-                    salt: sigSalt
+                    salt: sigSalt,
+                    hashAlgorithm: sigHash
                 )
                 innerPackets = onePassSig
                 innerPackets.append(contentsOf: literalPacket)
@@ -1118,21 +1123,26 @@ class OpenPGPPacketBuilder {
                 // 8.4.0 build 9 (plan 5l): Ed448, v5 or v6 framing.
                 innerPackets = try OpenPGP448.inlineSigned(key: ed448, literalPacket: literalPacket, data: plaintext)
             } else if signer.fingerprint.count == 32 {
-                var sigSalt = [UInt8](repeating: 0, count: 16)
-                guard SecRandomCopyBytes(kSecRandomDefault, sigSalt.count, &sigSalt) == errSecSuccess else {
-                    throw PacketBuilderError.sessionKeyGenerationFailed
-                }
                 let fp = Array(signer.fingerprint.prefix(32))
                 // 8.3.0 (4.1): a composite ML-DSA + EdDSA primary signs here
                 // too; the algorithm octet and signature come from the signer.
+                // 8.5.0 build 11 (plan 3m): its hash too, and the salt length
+                // that goes with it (32 octets for ML-DSA-87's SHA-512).
                 let v6Signer = V6SignatureKey(signer)
+                let sigHash = v6Signer.documentHashAlgorithm()
+                var sigSalt = [UInt8](repeating: 0, count: V6SignatureKey.saltLength(forHash: sigHash))
+                guard SecRandomCopyBytes(kSecRandomDefault, sigSalt.count, &sigSalt) == errSecSuccess else {
+                    throw PacketBuilderError.sessionKeyGenerationFailed
+                }
                 let onePassSig = buildOnePassSignaturePacketV6(sigType: 0x00, salt: sigSalt, fingerprint: fp,
-                                                               pubAlgo: v6Signer.publicKeyAlgorithm)
+                                                               pubAlgo: v6Signer.publicKeyAlgorithm,
+                                                               hashAlgorithm: sigHash)
                 let signaturePacket = try buildBinarySignaturePacketV6(
                     signer: v6Signer,
                     fingerprint: fp,
                     literalBody: plaintext,
-                    salt: sigSalt
+                    salt: sigSalt,
+                    hashAlgorithm: sigHash
                 )
                 innerPackets = onePassSig
                 innerPackets.append(contentsOf: literalPacket)
@@ -1369,12 +1379,13 @@ class OpenPGPPacketBuilder {
         sigType: UInt8,
         salt: [UInt8],
         fingerprint: [UInt8],
-        pubAlgo: UInt8 = 27
+        pubAlgo: UInt8 = 27,
+        hashAlgorithm: UInt8 = 8
     ) -> [UInt8] {
         var body: [UInt8] = []
         body.append(6)            // version 6
         body.append(sigType)      // 0x00 = binary document
-        body.append(8)            // hash algo: SHA-256
+        body.append(hashAlgorithm) // hash algo: SHA-256, or SHA-512 for ML-DSA-87 (8.5.0 build 11, plan 3m)
         body.append(pubAlgo)      // pub algo: 27 Ed25519 (native), 30/31 composite (8.3.0, 4.1)
         body.append(UInt8(salt.count))
         body.append(contentsOf: salt)
@@ -1391,12 +1402,14 @@ class OpenPGPPacketBuilder {
         signer: V6SignatureKey,
         fingerprint: [UInt8],
         literalBody: [UInt8],
-        salt: [UInt8]
+        salt: [UInt8],
+        hashAlgorithm: UInt8 = 8
     ) throws -> [UInt8] {
         let v6FP = Array(fingerprint.prefix(32))
         let creationTime = UInt32(Date().timeIntervalSince1970)
         // 8.3.0 (4.1): 27 for Ed25519, 30/31 for a composite ML-DSA + EdDSA
-        // key; both sign the same SHA-256 digest with a 16-octet salt.
+        // key. 8.5.0 build 11 (plan 3m): SHA-256 with a 16-octet salt, or
+        // SHA-512 with 32 for ML-DSA-87 + Ed448, chosen by the caller.
         let pubAlgo = signer.publicKeyAlgorithm
 
         // Hashed subpackets: creation time (2) + issuer fingerprint (33, v6 = 6||fp).
@@ -1417,7 +1430,7 @@ class OpenPGPPacketBuilder {
 
         // rawHashedPortion: 6 | sigType | algo | hash(8) | hashedLen(4) | hashed
         let sigType: UInt8 = 0x00
-        var rawHashedPortion: [UInt8] = [6, sigType, pubAlgo, 8]
+        var rawHashedPortion: [UInt8] = [6, sigType, pubAlgo, hashAlgorithm]
         let hashedLen32 = UInt32(hashedSubpackets.count)
         rawHashedPortion.append(UInt8((hashedLen32 >> 24) & 0xFF))
         rawHashedPortion.append(UInt8((hashedLen32 >> 16) & 0xFF))
@@ -1438,7 +1451,7 @@ class OpenPGPPacketBuilder {
         hashInput.append(UInt8((totalHashed4 >>  8) & 0xFF))
         hashInput.append(UInt8( totalHashed4        & 0xFF))
 
-        let digestBytes = Array(SHA256.hash(data: hashInput))
+        let digestBytes = V6SignatureKey.digest(hashInput, hashAlgorithm: hashAlgorithm)
         let sigBytes: [UInt8]
         do {
             sigBytes = try signer.sign(digest: digestBytes)
@@ -1449,9 +1462,9 @@ class OpenPGPPacketBuilder {
             throw PacketBuilderError.signingFailed(String(localized: "v6 signature must be \(String(describing: signer.signatureLength)) bytes, got \(sigBytes.count)"))
         }
 
-        // Packet body: 6 | sigType | algo | 8 | hashedLen(4) | hashed | unhashedLen(4) |
+        // Packet body: 6 | sigType | algo | hash | hashedLen(4) | hashed | unhashedLen(4) |
         //              unhashed | hashPrefix(2) | saltLen(1) | salt | sig
-        var sigBody: [UInt8] = [6, sigType, pubAlgo, 8]
+        var sigBody: [UInt8] = [6, sigType, pubAlgo, hashAlgorithm]
         sigBody.append(UInt8((hashedLen32 >> 24) & 0xFF))
         sigBody.append(UInt8((hashedLen32 >> 16) & 0xFF))
         sigBody.append(UInt8((hashedLen32 >> 8) & 0xFF))

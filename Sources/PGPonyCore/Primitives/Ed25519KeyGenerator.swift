@@ -107,7 +107,8 @@ class Ed25519KeyGenerator {
         expirationInterval: TimeInterval?,
         pqcEncryption: Bool = false,
         pqcSuite: LibrePGPSuite = .ky768_cv25519,
-        v4Algo35Subkey: Bool = false
+        v4Algo35Subkey: Bool = false,
+        librePGPClassicalSubkey: Bool = false
     ) throws -> Ed25519KeyGeneratorResult {
 
         let creationTime = UInt32(Date().timeIntervalSince1970)
@@ -210,14 +211,46 @@ class Ed25519KeyGenerator {
             subkeyBody: subkeyPubBody,
             creationTime: creationTime,
             keyID: keyID,
-            subkeyIsV5: pqcEncryption
+            subkeyIsV5: pqcEncryption,
+            // 8.5.0 build 5 (plan 3e, a tester's report): the default
+            // encryption subkey (Cv25519 or LibrePGP Kyber) takes the key's
+            // expiration. It was bound without one, so it read Never beside
+            // a primary with a date.
+            expirationInterval: expirationInterval
         )
         
+        // 8.5.0 build 10 (Android 4.8.2): a LibrePGP key can also carry a
+        // classical Cv25519 subkey, ahead of the Kyber one, for correspondents
+        // without post-quantum support. GnuPG's own Kyber keys have none.
+        var classicalPubBody: [UInt8] = []
+        var classicalSecretBody: [UInt8] = []
+        var classicalBindingSig: [UInt8] = []
+        if pqcEncryption && librePGPClassicalSubkey {
+            let cvKey = Curve25519.KeyAgreement.PrivateKey()
+            classicalPubBody = buildECDHPublicKeyBody(creationTime: creationTime,
+                                                      publicKey: Array(cvKey.publicKey.rawRepresentation))
+            classicalSecretBody = buildECDHSecretKeyBody(publicBody: classicalPubBody,
+                                                         privateKey: Array(cvKey.rawRepresentation),
+                                                         passphrase: passphrase)
+            classicalBindingSig = try buildSubkeyBindingSignature(
+                signingKey: signingKey,
+                primaryKeyBody: primaryPubBody,
+                subkeyBody: classicalPubBody,
+                creationTime: creationTime,
+                keyID: keyID,
+                expirationInterval: expirationInterval
+            )
+        }
+
         // Assemble transferable public key
         var publicKeyPackets = Data()
         publicKeyPackets.append(buildPacket(tag: 6, body: Data(primaryPubBody)))  // Public-Key
         publicKeyPackets.append(buildPacket(tag: 13, body: Data(userIDBytes)))     // User ID
         publicKeyPackets.append(buildPacket(tag: 2, body: Data(selfSignature)))    // Signature
+        if !classicalPubBody.isEmpty {
+            publicKeyPackets.append(buildPacket(tag: 14, body: Data(classicalPubBody)))
+            publicKeyPackets.append(buildPacket(tag: 2, body: Data(classicalBindingSig)))
+        }
         publicKeyPackets.append(buildPacket(tag: 14, body: Data(subkeyPubBody)))   // Public-Subkey
         publicKeyPackets.append(buildPacket(tag: 2, body: Data(subkeyBindingSig))) // Signature
 
@@ -273,6 +306,10 @@ class Ed25519KeyGenerator {
         secretKeyPackets.append(buildPacket(tag: 5, body: Data(primarySecretBody)))  // Secret-Key
         secretKeyPackets.append(buildPacket(tag: 13, body: Data(userIDBytes)))        // User ID
         secretKeyPackets.append(buildPacket(tag: 2, body: Data(selfSignature)))       // Signature
+        if !classicalSecretBody.isEmpty {
+            secretKeyPackets.append(buildPacket(tag: 7, body: Data(classicalSecretBody)))
+            secretKeyPackets.append(buildPacket(tag: 2, body: Data(classicalBindingSig)))
+        }
         secretKeyPackets.append(buildPacket(tag: 7, body: Data(subkeySecretBody)))    // Secret-Subkey
         secretKeyPackets.append(buildPacket(tag: 2, body: Data(subkeyBindingSig)))    // Signature
         if v4Algo35Subkey {
@@ -1224,9 +1261,10 @@ class Ed25519KeyGenerator {
             creationTime: creationTime, expirationInterval: expirationInterval, keyID: keyID
         )
         try await card.verify(pin: userPIN, mode: .signing)
+        // 8.5.0 build 5 (plan 3e): the subkey takes the key's expiration too.
         let bindSig = try await buildCardSubkeyBindingSignature(
             card: card, primaryKeyBody: primary.body, subkeyBody: subkey.body,
-            creationTime: creationTime, keyID: keyID
+            creationTime: creationTime, expirationInterval: expirationInterval, keyID: keyID
         )
 
         // Assemble + armor the transferable public key (no secret packets).
@@ -1299,11 +1337,15 @@ class Ed25519KeyGenerator {
         primaryKeyBody: [UInt8],
         subkeyBody: [UInt8],
         creationTime: UInt32,
+        expirationInterval: TimeInterval?,
         keyID: [UInt8]
     ) async throws -> [UInt8] {
         var hashedSubpackets = Data()
         hashedSubpackets.append(buildSubpacket(type: 2, data: creationTime.bigEndianBytes))
         hashedSubpackets.append(buildSubpacket(type: 27, data: [0x0C]))
+        if let interval = expirationInterval {
+            hashedSubpackets.append(buildSubpacket(type: 9, data: UInt32(interval).bigEndianBytes))
+        }
 
         var unhashedSubpackets = Data()
         unhashedSubpackets.append(buildSubpacket(type: 16, data: keyID))

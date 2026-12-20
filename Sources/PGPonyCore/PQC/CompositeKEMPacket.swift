@@ -46,13 +46,19 @@ enum CompositeKEMPacket {
         /// suite so every pre-8.2.0 construction site compiles and behaves
         /// exactly as before.
         let suite: CompositeSuite
+        /// 8.5.0 build 1 (plan 1.5): set for a Secure Enclave key. The ML-KEM
+        /// half is then held by the enclave and the ECC secret is in the key's
+        /// Keychain record, so `ecdhSecret` and `mlkemSeed` are empty and
+        /// both come through the session when a PKESK is opened.
+        let enclave: EnclaveKeySession?
 
         init(ecdhSecret: [UInt8], ecdhPublic: [UInt8], mlkemSeed: [UInt8],
-             suite: CompositeSuite = .ietf768) {
+             suite: CompositeSuite = .ietf768, enclave: EnclaveKeySession? = nil) {
             self.ecdhSecret = ecdhSecret
             self.ecdhPublic = ecdhPublic
             self.mlkemSeed = mlkemSeed
             self.suite = suite
+            self.enclave = enclave
         }
     }
 
@@ -132,6 +138,25 @@ enum CompositeKEMPacket {
         guard pkesk.mlkemCipherText.count == suite.mlkemCiphertextBytes else {
             throw Failure.malformed(String(localized: "ML-KEM ciphertext must be \(String(describing: suite.mlkemCiphertextBytes)) bytes"))
         }
+        // 8.5.0 build 1 (plan 1.5): a Secure Enclave key. The enclave
+        // decapsulates the ML-KEM half; the ECC half and the combiner are
+        // the ordinary ones.
+        if let session = secret.enclave {
+            guard session.kind == EnclaveKeyKind(level: suite.mlkemLevel),
+                  secret.ecdhPublic.count == suite.eccKeyBytes else {
+                throw Failure.malformed(String(localized: "bad secret material sizes"))
+            }
+            let share = try session.decapsulate(ciphertext: Data(pkesk.mlkemCipherText))
+            let ecdhSecret = try session.classicalSecret()
+            let kek = try CompositeKEMService.decapsulate(
+                mlkemKeyShare: share,
+                ecdhCipherText: Data(pkesk.ephemeralPublicKey),
+                ecdhSecretKey: Data(ecdhSecret),
+                ecdhPublicKey: Data(secret.ecdhPublic),
+                algId: suite.algId)
+            return try AESKeyWrap.unwrap(ciphertext: pkesk.wrappedSessionKey, kek: [UInt8](kek))
+        }
+
         guard secret.ecdhSecret.count == suite.eccKeyBytes,
               secret.mlkemSeed.count == 64,
               secret.ecdhPublic.count == suite.eccKeyBytes else {
@@ -173,15 +198,24 @@ enum CompositeKEMPacket {
     /// falls through to try every key. A suite-mismatched key (768 key
     /// against a 36 PKESK) fails decryptSessionKey's algorithm guard and is
     /// skipped the same way.
-    static func trySessionKey(pkesk: ParsedPKESK, keys: [DecryptionKey]) -> [UInt8]? {
+    ///
+    /// 8.5.0 build 1 (plan 1.5): throws only when the user cancels the Face
+    /// ID or passcode prompt of a Secure Enclave key, so the decrypt screen
+    /// says that and not "no matching key". Every other failure moves on to
+    /// the next key, as before.
+    static func trySessionKey(pkesk: ParsedPKESK, keys: [DecryptionKey]) throws -> [UInt8]? {
         guard CompositeSuite.from(algId: pkesk.algorithm) != nil else { return nil }
         for key in keys {
             let targeted = pkesk.keyFingerprint == key.subkeyFingerprint
                 || (!pkesk.keyID.isEmpty && pkesk.keyID == key.subkeyID)
             let anonymous = pkesk.keyFingerprint.isEmpty && pkesk.keyID.allSatisfy { $0 == 0 }
             guard targeted || anonymous else { continue }
-            if let sk = try? decryptSessionKey(pkesk: pkesk, secret: key.secret) {
-                return sk
+            do {
+                return try decryptSessionKey(pkesk: pkesk, secret: key.secret)
+            } catch EnclaveKeyError.cancelled {
+                throw EnclaveKeyError.cancelled
+            } catch {
+                continue
             }
         }
         return nil

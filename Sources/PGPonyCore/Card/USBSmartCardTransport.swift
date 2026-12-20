@@ -42,12 +42,13 @@
 // └─────────────────────────────────────────────────────────────────────────┘
 //
 // ┌─────────────────────────────────────────────────────────────────────────┐
-// │ 2. STATUS-WORD MAPPING — confirmed.                                     │
+// │ 2. STATUS-WORD MAPPING — corrected in 8.4.1.                            │
 // │                                                                         │
-// │ `YKFAPDUError` is a subclass of `YKFSessionError` whose `code` IS the    │
-// │ raw ISO 7816 status word. The parent's own codes are 0x01...0x09, so     │
-// │ the CLASS is the discriminator rather than the value — see               │
-// │ statusWord(from:) below.                                                 │
+// │ A card status other than 0x9000 comes back from YKFSmartCardInterface    │
+// │ as a plain `YKFSessionError` (errorWithCode:statusCode), NOT the        │
+// │ `YKFAPDUError` subclass this file used to require, so every such status │
+// │ was reported as a dropped connection. The status word is the code; see  │
+// │ USBStatusWord below.                                                     │
 // │                                                                         │
 // │ YubiKit also splits the response: `dataFromKeyResponse` /               │
 // │ `statusCodeFromKeyResponse`, so the trailing SW is stripped from the     │
@@ -69,6 +70,30 @@
 // rather than theoretical — see that section before wiring PIN reuse to it.
 
 import Foundation
+
+/// 8.4.1: which YubiKit errors are really card status words.
+///
+/// YubiKit 4.7.0's smart card interface answers a non-0x9000 status with
+/// `[YKFSessionError errorWithCode:statusCode]` (YKFSmartCardInterface.m,
+/// executeRecursiveCommand), a plain YKFSessionError in the "com.yubico"
+/// domain whose code is the two status bytes. YubiKit's own session errors in
+/// that domain use codes 0x01...0x09 (timeouts, connection lost), so a code in
+/// the two ISO 7816 status classes, 0x6000...0x6FFF and 0x9000...0x9FFF, can
+/// only be a card answer. Anything else, including CryptoTokenKit's own
+/// errors, is a transport failure.
+///
+/// Before this, only the YKFAPDUError subclass counted, which YubiKit never
+/// produces on this path, so every refusal over USB-C read as "The card
+/// connection dropped": a wrong PIN, and on every connect a card without a
+/// KDF data object, whose GET DATA 00F9 answers 6A88 (a YubiKey 5 on firmware
+/// 5.1, for one, which works over NFC where the status arrives as bytes).
+enum USBStatusWord {
+    static func decode(domain: String, code: Int, sessionDomain: String) -> (sw1: UInt8, sw2: UInt8)? {
+        guard domain == sessionDomain else { return nil }
+        guard (0x6000...0x6FFF).contains(code) || (0x9000...0x9FFF).contains(code) else { return nil }
+        return (UInt8((code >> 8) & 0xFF), UInt8(code & 0xFF))
+    }
+}
 
 #if canImport(YubiKit)
 import YubiKit
@@ -216,25 +241,14 @@ final class USBSmartCardTransport: NSObject, CardTransport {
         }
     }
 
-    /// Recover (sw1, sw2) from a card response that YubiKit reported as an error.
-    ///
-    /// Verified against YubiKit 4.7.0: `YKFAPDUError` is a subclass of
-    /// `YKFSessionError` whose `code` IS the raw ISO 7816 status word —
-    /// YubiKit's own `selectApplication:` does exactly `UInt16 statusCode =
-    /// error.code`. The parent class's own codes are 0x01...0x09 (read timeout,
-    /// touch timeout, connection lost), so **the class is the discriminator,
-    /// not the value**. A range check on `.code` would be fragile in both
-    /// directions: it would miss any status word outside the guessed range, and
-    /// it would happily misread an unrelated error that landed inside it,
-    /// fabricating a card status out of a transport failure.
+    /// Recover (sw1, sw2) from a card response that YubiKit reported as an
+    /// error. See USBStatusWord (8.4.1) for why the domain and the code range
+    /// decide, and what the earlier class check got wrong.
     ///
     /// Returns nil for genuine transport failures, which then throw.
     static func statusWord(from error: Error) -> (sw1: UInt8, sw2: UInt8)? {
         let ns = error as NSError
-        guard ns.isKind(of: YKFAPDUError.self) else { return nil }
-        let code = ns.code
-        guard code >= 0, code <= 0xFFFF else { return nil }
-        return (UInt8((code >> 8) & 0xFF), UInt8(code & 0xFF))
+        return USBStatusWord.decode(domain: ns.domain, code: ns.code, sessionDomain: YKFSessionErrorDomain)
     }
 
     /// Map a genuine transport failure. An unplug mid-operation is the wired

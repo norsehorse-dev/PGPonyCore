@@ -102,14 +102,22 @@ public struct PairResult: Equatable, Sendable {
     public let id: Int
     public let ok: Bool
     public let error: String?
+    /// PGPony 8.5.0 build 12 (Android 4.8.0 RC10): the other user answered
+    /// with Skip. Written only when true, so a RESULT without it is byte for
+    /// byte what earlier versions send, and a reader that does not know the
+    /// member still has the reason text.
+    public let skipped: Bool
 
-    public init(id: Int, ok: Bool, error: String? = nil) {
+    public init(id: Int, ok: Bool, error: String? = nil, skipped: Bool = false) {
         self.id = id
         self.ok = ok
         self.error = error
+        self.skipped = skipped
     }
 
-    var json: String { "{\"id\":\(id),\"ok\":\(ok),\"error\":\(error.map(PairJSON.string) ?? "null")}" }
+    var json: String {
+        "{\"id\":\(id),\"ok\":\(ok),\"error\":\(error.map(PairJSON.string) ?? "null")\(skipped ? ",\"skipped\":true" : "")}"
+    }
 }
 
 /// A message received in the session.
@@ -404,7 +412,8 @@ public actor PairSession {
             guard resultsAwaited.remove(id) != nil else {
                 return try protocolError("a result for an item that was not accepted")
             }
-            return .result(PairResult(id: id, ok: o["ok"] as? Bool ?? false, error: o["error"] as? String))
+            return .result(PairResult(id: id, ok: o["ok"] as? Bool ?? false, error: o["error"] as? String,
+                                      skipped: o["skipped"] as? Bool ?? false))
         case PairSession.bye:
             close()
             return .bye

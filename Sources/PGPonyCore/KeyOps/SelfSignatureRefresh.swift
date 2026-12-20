@@ -45,6 +45,11 @@ import Security
 
 enum SelfSignatureRefresh {
 
+    /// 8.5.0 build 10 (Android 4.8.0, #86): the hash the new signatures use,
+    /// 8 (SHA-256) or 10 (SHA-512), chosen on the Refresh alert. Set with
+    /// `$hashID.withValue` around `refresh`.
+    @TaskLocal static var hashID: UInt8 = 8
+
     struct Result {
         let publicKeyData: Data
         let secretKeyData: Data
@@ -71,7 +76,7 @@ enum SelfSignatureRefresh {
         var errorDescription: String? {
             switch self {
             case .unsupportedKey:
-                return String(localized: "Refresh Self-Signatures works on v4 Ed25519 and RSA key pairs.")
+                return String(localized: "Refresh Self-Signatures works on Ed25519, Ed448, RSA and ML-DSA key pairs.")
             case .primaryNotOnDevice:
                 return String(localized: "The primary key's secret is not on this device, so its self-signatures can't be signed again.")
             case .noPrimaryKeyPacket:
@@ -92,18 +97,24 @@ enum SelfSignatureRefresh {
         guard let packets = try? OpenPGPPacketParser.parsePackets(data: Array(publicKeyData)),
               let primary = packets.first(where: { $0.tag == 6 }) else { return false }
         // 8.4.0 build 10 (plan 5m): an Ed448 primary, v5 or v6.
+        // 8.5.0 build 11 (Android 4.8.1): a v6 Ed25519 or ML-DSA primary.
         return supports(primaryBody: primary.body) || Ed448KeyEditor.supports(primaryBody: primary.body)
+            || supportsV6(primaryBody: primary.body)
     }
 
     /// Re-sign the self-signatures of the key pair in (`publicKeyData`,
     /// `secretKeyData`), both binary. `passphrase` unlocks the primary and any
     /// signing subkey whose back-signature is made again. Throws the
     /// passphrase errors of PGPService unchanged.
+    /// 8.5.0 build 9 (plan 4.2): `primaryKeyFlags`, when set, replaces the key
+    /// flags of each User ID certification (Generate Key's "Primary certifies
+    /// only" passes 0x01). Not for Ed448 primaries.
     static func refresh(
         publicKeyData: Data,
         secretKeyData: Data,
         passphrase: String?,
-        now: Date = Date()
+        now: Date = Date(),
+        primaryKeyFlags: UInt8? = nil
     ) throws -> Result {
         let pubPackets = try OpenPGPPacketParser.parsePackets(data: Array(publicKeyData))
         let secPackets = try OpenPGPPacketParser.parsePackets(data: Array(secretKeyData))
@@ -116,6 +127,12 @@ enum SelfSignatureRefresh {
             return try refreshEd448(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
                                     passphrase: passphrase, now: now)
         }
+        // 8.5.0 build 11 (Android 4.8.1): a v6 Ed25519 or composite ML-DSA
+        // primary, every expiry kept, through V6KeyGenerator.
+        if supportsV6(primaryBody: primaryBody) {
+            return try refreshV6(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                                 secretPackets: secPackets, passphrase: passphrase, now: now)
+        }
         guard supports(primaryBody: primaryBody) else { throw RefreshError.unsupportedKey }
         guard let primarySecret = secPackets.first(where: { $0.tag == 5 }) else {
             throw RefreshError.noPrimaryKeyPacket
@@ -123,9 +140,109 @@ enum SelfSignatureRefresh {
         if OpenPGPPacketParser.gnuStub(secretBody: primarySecret.body) != nil {
             throw RefreshError.primaryNotOnDevice
         }
+        let primarySigner = try signer(secretRing: secretKeyData, algorithm: primaryBody[5], passphrase: passphrase)
+        return try refreshV4(pubPackets: pubPackets, secPackets: secPackets, primaryBody: primaryBody,
+                             primarySigner: primarySigner, passphrase: passphrase, now: now,
+                             primaryKeyFlags: primaryKeyFlags)
+    }
+
+    // MARK: - 8.5.0 build 12 (Android 4.8.0, #71): the primary on a hardware key
+
+    /// Whether Refresh can sign `publicKeyData`'s self-signatures on a
+    /// hardware key: a v4 primary that is Ed25519, RSA or ECDSA.
+    static func supportsCard(publicKeyData: Data) -> Bool {
+        guard let packets = try? OpenPGPPacketParser.parsePackets(data: Array(publicKeyData)),
+              let primary = packets.first(where: { $0.tag == 6 }) else { return false }
+        return supportsCard(primaryBody: primary.body)
+    }
+
+    private static func supportsCard(primaryBody: [UInt8]) -> Bool {
+        if supports(primaryBody: primaryBody) { return true }
+        return primaryBody.count > 7 && primaryBody[0] == 4 && primaryBody[5] == 19
+    }
+
+    private final class DigestRecorder {
+        var digests: [[UInt8]] = []
+    }
+
+    /// The digests a hardware key has to sign for this refresh, in order.
+    /// The same `now` given to `refresh(... answers:)` gives the same digests.
+    static func cardDigests(publicKeyData: Data, secretKeyData: Data,
+                            algorithm: CardSignatureAlgorithm, now: Date) throws -> [[UInt8]] {
+        let recorder = DigestRecorder()
+        let length = algorithm == .eddsa ? 64 : 2
+        _ = try refreshWithCard(publicKeyData: publicKeyData, secretKeyData: secretKeyData, algorithm: algorithm, now: now) { digest in
+            recorder.digests.append(digest)
+            return [UInt8](repeating: 1, count: length)
+        }
+        return recorder.digests
+    }
+
+    /// The refresh with the primary's signatures taken from `answers`: the
+    /// hardware key's raw answer for each digest of `cardDigests`.
+    static func refresh(publicKeyData: Data, secretKeyData: Data, algorithm: CardSignatureAlgorithm,
+                        answers: [[UInt8]: [UInt8]], now: Date) throws -> Result {
+        try refreshWithCard(publicKeyData: publicKeyData, secretKeyData: secretKeyData, algorithm: algorithm, now: now) { digest in
+            guard let answer = answers[digest] else { throw RefreshError.signatureFailed }
+            return answer
+        }
+    }
+
+    /// Both steps with the hardware key between them: every digest goes to
+    /// `card.sign`, one after the other. A signing subkey whose secret is not
+    /// on this device keeps its old binding (it cannot sign its
+    /// back-signature here), as on a software key.
+    static func refreshOnCard(publicKeyData: Data, secretKeyData: Data, card: CardEditSigner,
+                              now: Date = Date()) async throws -> Result {
+        let algorithm = card.algorithm
+        let digests = try await runOffMainThread {
+            try SelfSignatureRefresh.cardDigests(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                                                 algorithm: algorithm, now: now)
+        }
+        var answers: [[UInt8]: [UInt8]] = [:]
+        for digest in digests where answers[digest] == nil {
+            answers[digest] = try await card.sign(digest)
+        }
+        let signed = answers
+        return try await runOffMainThread {
+            try SelfSignatureRefresh.refresh(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                                             algorithm: algorithm, answers: signed, now: now)
+        }
+    }
+
+    private static func refreshWithCard(publicKeyData: Data, secretKeyData: Data, algorithm: CardSignatureAlgorithm,
+                                        now: Date, raw: @escaping (_ digest: [UInt8]) throws -> [UInt8]) throws -> Result {
+        let pubPackets = try OpenPGPPacketParser.parsePackets(data: Array(publicKeyData))
+        let secPackets = secretKeyData.isEmpty ? [] : try OpenPGPPacketParser.parsePackets(data: Array(secretKeyData))
+        guard let primaryBody = pubPackets.first(where: { $0.tag == 6 })?.body else {
+            throw RefreshError.noPrimaryKeyPacket
+        }
+        guard supportsCard(primaryBody: primaryBody) else { throw RefreshError.unsupportedKey }
+        // The card's signature key has to be the primary's kind (RSA is 1 or 3 in a key packet).
+        let keyAlgorithm: UInt8 = primaryBody[5] == 3 ? 1 : primaryBody[5]
+        guard keyAlgorithm == algorithm.packetAlgorithmID else { throw RefreshError.unsupportedKey }
+        let signer = Signer(algorithm: algorithm.packetAlgorithmID, hash: algorithm.hashAlgorithmID) { digest in
+            guard let values = CardEditSigner.mpiValues(try raw(digest), algorithm: algorithm) else {
+                throw RefreshError.signatureFailed
+            }
+            return values
+        }
+        return try refreshV4(pubPackets: pubPackets, secPackets: secPackets, primaryBody: primaryBody,
+                             primarySigner: signer, passphrase: nil, now: now, primaryKeyFlags: nil)
+    }
+
+    /// The v4 refresh itself, whoever signs for the primary.
+    private static func refreshV4(
+        pubPackets: [ParsedPacket],
+        secPackets: [ParsedPacket],
+        primaryBody: [UInt8],
+        primarySigner: Signer,
+        passphrase: String?,
+        now: Date,
+        primaryKeyFlags: UInt8?
+    ) throws -> Result {
         let primaryFP = OpenPGPPacketParser.computeV4Fingerprint(packetBody: primaryBody)
         let primaryKeyID = Array(primaryFP.suffix(8))
-        let primarySigner = try signer(secretRing: secretKeyData, algorithm: primaryBody[5], passphrase: passphrase)
         let primaryFrame = CertificateValidator.frameKey(primaryBody, signatureVersion: 4)
 
         var pubBlocks = blocks(pubPackets)
@@ -155,7 +272,12 @@ enum SelfSignatureRefresh {
                 continue
             }
             var hashed = subpacket(2, u32be(sigTime))
-            hashed += preserved(base.hashedSubpackets)
+            if let primaryKeyFlags {
+                hashed += preserved(base.hashedSubpackets.filter { $0.type != 27 })
+                hashed += subpacket(27, [primaryKeyFlags])
+            } else {
+                hashed += preserved(base.hashedSubpackets)
+            }
             hashed += subpacket(33, [4] + primaryFP)
             let body = try makeSignature(sigType: 0x13, signer: primarySigner, document: document,
                                          hashed: hashed, unhashed: subpacket(16, primaryKeyID))
@@ -304,6 +426,55 @@ enum SelfSignatureRefresh {
         )
     }
 
+    /// 8.5.0 build 11 (Android 4.8.1): a v6 primary this refresh signs with:
+    /// Ed25519 (27) or a composite ML-DSA-65 or ML-DSA-87 key (30, 31).
+    static func supportsV6(primaryBody: [UInt8]) -> Bool {
+        primaryBody.count > 5 && primaryBody[0] == 6 && [27, 30, 31].contains(primaryBody[5])
+    }
+
+    /// 8.5.0 build 11 (Android 4.8.1): Refresh Self-Signatures for a v6
+    /// Ed25519 or ML-DSA primary. Each signer keeps its own hash (SHA-512 for
+    /// Ed25519, SHA-256 for a composite key), so the hash the alert offers for
+    /// v4 keys does not apply. A signing subkey gets a fresh back-signature
+    /// when it is the Ed25519 or ML-DSA signing subkey this device unlocks.
+    private static func refreshV6(publicKeyData: Data, secretKeyData: Data, secretPackets: [ParsedPacket],
+                                  passphrase: String?, now: Date) throws -> Result {
+        guard let primarySecret = secretPackets.first(where: { $0.tag == 5 }) else {
+            throw RefreshError.noPrimaryKeyPacket
+        }
+        if OpenPGPPacketParser.gnuStub(secretBody: primarySecret.body) != nil {
+            throw RefreshError.primaryNotOnDevice
+        }
+        let primary = try PGPService.shared.extractPrimaryCertificationKey(fromSecretKeyData: secretKeyData,
+                                                                           passphrase: passphrase)
+        let primaryFP = Array(primary.fingerprint.suffix(32))
+        var signingSubkeys: [[UInt8]: V6SignatureKey] = [:]
+        if let sub = try? PGPService.shared.extractEd25519SigningKey(fromSecretKeyData: secretKeyData,
+                                                                     passphrase: passphrase, preferSigningSubkey: true) {
+            let subFP = Array(sub.fingerprint.suffix(32))
+            if subFP != primaryFP { signingSubkeys[subFP] = V6SignatureKey(sub) }
+        }
+        let result: V6KeyGenerator.V6RefreshResult
+        do {
+            result = try V6KeyGenerator.refreshV6SelfSignatures(
+                publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                primarySigner: V6SignatureKey(primary), primaryFingerprint: primaryFP,
+                signingSubkeys: signingSubkeys, now: now)
+        } catch V6KeyGenerator.V6EditError.noPrimary {
+            throw RefreshError.noPrimaryKeyPacket
+        }
+        guard result.userIDsResigned > 0 || result.subkeysResigned > 0 else { throw RefreshError.nothingToSign }
+        return Result(
+            publicKeyData: result.publicKeyData,
+            secretKeyData: result.secretKeyData,
+            armoredPublicKey: PublicKeyBundle.armorPublicKeyBlock(Array(result.publicKeyData)),
+            userIDsResigned: result.userIDsResigned,
+            subkeysResigned: result.subkeysResigned,
+            restoredSubkeys: [],
+            passedOver: result.passedOver
+        )
+    }
+
     // MARK: - Ring blocks
 
     /// A key or User ID packet and the packets that follow it up to the next
@@ -422,6 +593,9 @@ enum SelfSignatureRefresh {
 
     private struct Signer {
         let algorithm: UInt8
+        /// 8.5.0 build 12: the hash a hardware key signs with (8, 9 or 10).
+        /// Nil follows `hashID`.
+        var hash: UInt8? = nil
         let sign: (_ digest: [UInt8]) throws -> [[UInt8]]
     }
 
@@ -455,7 +629,10 @@ enum SelfSignatureRefresh {
         let privateKey = rsa.privateKey
         return Signer(algorithm: 1) { digest in
             var error: Unmanaged<CFError>?
-            guard let sig = SecKeyCreateSignature(privateKey, .rsaSignatureDigestPKCS1v15SHA256,
+            // 8.5.0 build 10: the DigestInfo follows the digest's length.
+            let scheme: SecKeyAlgorithm = digest.count == 64
+                ? .rsaSignatureDigestPKCS1v15SHA512 : .rsaSignatureDigestPKCS1v15SHA256
+            guard let sig = SecKeyCreateSignature(privateKey, scheme,
                                                   Data(digest) as CFData, &error) as Data? else {
                 throw RefreshError.signatureFailed
             }
@@ -484,14 +661,21 @@ enum SelfSignatureRefresh {
         return body
     }
 
-    /// A complete v4 signature body (not framed) over `document` with SHA-256.
+    /// A complete v4 signature body (not framed) over `document` with
+    /// SHA-256, or SHA-512 when `hashID` is 10.
     private static func makeSignature(sigType: UInt8, signer: Signer, document: [UInt8],
                                       hashed: [UInt8], unhashed: [UInt8]) throws -> [UInt8] {
-        let trailer: [UInt8] = [4, sigType, signer.algorithm, 8] + u16be(UInt16(hashed.count)) + hashed
+        let hash: UInt8 = signer.hash ?? (hashID == 10 ? 10 : 8)
+        let trailer: [UInt8] = [4, sigType, signer.algorithm, hash] + u16be(UInt16(hashed.count)) + hashed
         var input = Data(document)
         input.append(contentsOf: trailer)
         input.append(contentsOf: [4, 0xFF] + u32be(UInt32(trailer.count)))
-        let digest = Array(SHA256.hash(data: input))
+        let digest: [UInt8]
+        switch hash {
+        case 10: digest = Array(SHA512.hash(data: input))
+        case 9: digest = Array(SHA384.hash(data: input))
+        default: digest = Array(SHA256.hash(data: input))
+        }
         let mpis = try signer.sign(digest)
         var body = trailer
         body += u16be(UInt16(unhashed.count)) + unhashed
@@ -553,5 +737,115 @@ enum SelfSignatureRefresh {
     private static func u16be(_ v: UInt16) -> [UInt8] { [UInt8(v >> 8), UInt8(v & 0xFF)] }
     private static func u32be(_ v: UInt32) -> [UInt8] {
         [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+    }
+}
+
+// MARK: - 8.5.0 build 9 (plan 4.2): Generate Key's "Primary certifies only"
+
+// Here, not in ClassicalSubkeyGen.swift, because the Action extension
+// compiles that file and not this one.
+extension ClassicalSubkeyGen {
+
+    /// `compose`, with "Primary certifies only" when `certifyOnly` is set. The
+    /// User ID certifications are signed again with key flags 0x01 before the
+    /// chosen subkeys go on, so the only binding signed again with them is the
+    /// default subkey's. A signing subkey of the primary's type goes on first
+    /// when `subkeys` has none.
+    static func compose(
+        publicKeyData: Data,
+        secretKeyData: Data,
+        includeDefaultEncryptionSubkey: Bool,
+        subkeys: [SubkeyType],
+        expirationInterval: TimeInterval?,
+        passphrase: String?,
+        certifyOnly: Bool
+    ) throws -> Composed {
+        guard certifyOnly else {
+            return try compose(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                               includeDefaultEncryptionSubkey: includeDefaultEncryptionSubkey, subkeys: subkeys,
+                               expirationInterval: expirationInterval, passphrase: passphrase)
+        }
+        let base = try compose(publicKeyData: publicKeyData, secretKeyData: secretKeyData,
+                               includeDefaultEncryptionSubkey: includeDefaultEncryptionSubkey, subkeys: [],
+                               expirationInterval: expirationInterval, passphrase: passphrase)
+        let refreshed = try SelfSignatureRefresh.refresh(publicKeyData: base.publicKeyData,
+                                                         secretKeyData: base.secretKeyData,
+                                                         passphrase: passphrase, primaryKeyFlags: 0x01)
+        var chosen = subkeys
+        if let signing = certifyOnlySigningType(forPrimary: primaryAlgorithm(refreshed.publicKeyData)),
+           !chosen.contains(where: \.isSign) {
+            chosen.insert(signing, at: 0)
+        }
+        return try compose(publicKeyData: refreshed.publicKeyData, secretKeyData: refreshed.secretKeyData,
+                           includeDefaultEncryptionSubkey: true, subkeys: chosen,
+                           expirationInterval: expirationInterval, passphrase: passphrase)
+    }
+
+    /// The primary's type for `certifyOnlySigningType`: RSA by its modulus
+    /// size, else Ed25519.
+    private static func primaryAlgorithm(_ publicData: Data) -> KeyAlgorithm {
+        guard let body = (try? OpenPGPPacketParser.parsePackets(data: Array(publicData)))?.first(where: { $0.tag == 6 })?.body,
+              body.count > 7, body[5] == 1 || body[5] == 3 else { return .ed25519 }
+        let bits = Int(body[6]) << 8 | Int(body[7])
+        return bits <= 2048 ? .rsa2048 : .rsa4096
+    }
+}
+
+// MARK: - 8.5.0 build 12: edits signed on a hardware key
+
+// CORE NOTE: CardEditSigner and CardEditError live in the app's
+// UserIdService.swift, which the core does not carry. Copied verbatim, since
+// refreshOnCard above takes one.
+
+/// The primary's signature made on a hardware key, not with a secret on this
+/// device. `sign` takes the digest and gives back the card's raw answer
+/// (R || S for EdDSA and ECDSA, one modulus-length value for RSA). v4 keys
+/// only: an OpenPGP card signs for no other.
+struct CardEditSigner {
+    let algorithm: CardSignatureAlgorithm
+    let sign: (_ digest: [UInt8]) async throws -> [UInt8]
+
+    /// The card's raw answer as the signature's MPI values, not yet framed.
+    /// Nil when the answer does not have the algorithm's shape.
+    static func mpiValues(_ raw: [UInt8], algorithm: CardSignatureAlgorithm) -> [[UInt8]]? {
+        switch algorithm {
+        case .eddsa:
+            guard raw.count == 64 else { return nil }
+            return [Array(raw[0..<32]), Array(raw[32..<64])]
+        case .rsa:
+            guard !raw.isEmpty else { return nil }
+            return [raw]
+        case .ecdsa:
+            guard !raw.isEmpty, raw.count % 2 == 0 else { return nil }
+            return [Array(raw[0..<(raw.count / 2)]), Array(raw[(raw.count / 2)...])]
+        }
+    }
+
+    /// Whether the hardware key's signature slot holds the primary key
+    /// `primaryFingerprint`, which every edit here needs: a card whose
+    /// signature slot holds a signing subkey cannot certify. Hex in any case,
+    /// spaces allowed.
+    static func slotHoldsPrimary(signFingerprint: String?, primaryFingerprint: String) -> Bool {
+        func norm(_ s: String) -> String { s.replacingOccurrences(of: " ", with: "").uppercased() }
+        guard let slot = signFingerprint.map(norm), !slot.isEmpty else { return false }
+        return slot == norm(primaryFingerprint)
+    }
+}
+
+/// Why a hardware key cannot sign a key edit.
+enum CardEditError: LocalizedError, Equatable {
+    case notThisKey
+    case primaryNotInSignatureSlot
+    case unsupportedAlgorithm
+
+    var errorDescription: String? {
+        switch self {
+        case .notThisKey:
+            return String(localized: "This isn't the hardware key for this key.")
+        case .primaryNotInSignatureSlot:
+            return String(localized: "This hardware key's signature slot does not hold this key's primary key, so it can't sign this change.")
+        case .unsupportedAlgorithm:
+            return String(localized: "This hardware key's signature key is of a kind PGPony can't sign key changes with.")
+        }
     }
 }

@@ -15,7 +15,16 @@ app code, just the core.
 
 ## What's in here
 
-This tree is the **PGPony 8.4.0** core.
+This tree is the **PGPony 8.5.0** core.
+
+Added in 8.5.0: key generation with post-quantum components held in the Secure
+Enclave, on both v6 composite tiers and per component (through a seam, below);
+exporting a key pair with only its subkeys' secrets, as `gpg
+--export-secret-subkeys` does; SSH keys of OpenSSH's composite type
+ssh-mldsa44-ed25519 (ML-DSA-44 key generation, bcrypt_pbkdf and Blowfish for
+OpenSSH key files, in plain Swift); key edits and self-signature refresh signed
+on a hardware key; software RSA expiration editing; and the other form of the
+v4 passphrase packet (an encrypted session key), which Bouncy Castle writes.
 
 Added in 8.4.0: Ed448 (RFC 8032, on the existing X448 field arithmetic) and the
 ML-DSA-87 + Ed448 composite (RFC 9980 algorithm 31); Ed448 + X448 keys in both
@@ -51,12 +60,13 @@ no such caveat and needs only CoreNFC.
 |---|---|
 | **Ed448** | Ed448 and X448 keys, LibrePGP v5 and RFC 9580 v6: key parsing, unlock, streaming signing and the key editor (expiration, User IDs, subkeys) |
 | **Packet** | OpenPGP packet builder + parser (RFC 9580 / v6, partial body lengths, SEIPD v1/v2), multi-recipient envelopes across classical, composite and LibrePGP recipients, streaming binary signing, a from-scratch BZip2 decoder for compression algorithm 3, input size limits, and armor extraction from surrounding text |
-| **Primitives** | AEAD/OCB, AES key-wrap (RFC 3394), Argon2 + classic S2K, Cv25519 ECDH, NIST P-256/384/521 ECDH and ECDSA (RFC 6637), X448 (RFC 7748), Ed448 (RFC 8032), brainpoolP256r1/384r1/512r1 (RFC 5639) ECDH and ECDSA verification, DSA verification (FIPS 186), a big unsigned integer with Montgomery arithmetic, Ed25519 keygen, Keccak/KMAC/SHA3-256/SHA3-512/SHAKE256 |
+| **Primitives** | AEAD/OCB, AES key-wrap (RFC 3394), Argon2 + classic S2K, Cv25519 ECDH, NIST P-256/384/521 ECDH and ECDSA (RFC 6637), X448 (RFC 7748), Ed448 (RFC 8032), brainpoolP256r1/384r1/512r1 (RFC 5639) ECDH and ECDSA verification, DSA verification (FIPS 186), a big unsigned integer with Montgomery arithmetic, Ed25519 keygen, Keccak/KMAC/SHA3-256/SHA3-512/SHAKE128/SHAKE256 |
 | **PQC** | ML-KEM via the vendored liboqs + composite-KEM packet handling (RFC 9980): ML-KEM-768 with X25519 (algorithm 35, on v6 and v4 keys) and ML-KEM-1024 with X448 (algorithm 36); composite ML-DSA-65 with Ed25519 (algorithm 30) and ML-DSA-87 with Ed448 (algorithm 31) signatures (sign and verify, iOS 26); the LibrePGP ML-KEM-768 + brainpoolP256r1 and ML-KEM-1024 + brainpoolP384r1 composites |
 | **LibrePGP** | LibrePGP (v5) encrypt / decrypt / combiner for GnuPG interop |
 | **KeyGen** | v6 key generation (RFC 9580), post-quantum and authentication subkeys on existing v6 keys, classical, post-quantum and authentication subkeys (RSA, Ed25519, Cv25519, X25519, ML-KEM, ML-DSA) on existing v4 and v6 keys |
-| **KeyOps** | software key-expiration editing: fresh self-certs/bindings, gpg-verifiable, revoked identities and subkeys left alone; certificate binding verification (subkey bindings and back-signatures) for recipient selection; one subkey's expiration on its own; certification signatures (0x10 to 0x13) and their revocation; self-signature refresh |
+| **KeyOps** | software key-expiration editing: fresh self-certs/bindings, gpg-verifiable, revoked identities and subkeys left alone; certificate binding verification (subkey bindings and back-signatures) for recipient selection; one subkey's expiration on its own; certification signatures (0x10 to 0x13) and their revocation; self-signature refresh, on the device or on a hardware key; exporting a key pair with only its subkeys' secrets |
 | **Card** | OpenPGP smartcard protocol: APDU command layer, PSO:CDS/DECIPHER, PIN, KDF-DO (00F9) derived PINs, on-card GEN, keytocard (moving an existing RSA, Ed25519 or Cv25519 key into a card slot), ECDSA signing on NIST curves, over a transport seam with NFC and USB-C implementations |
+| **SSH** | SSH-only ssh-mldsa44-ed25519 keys (draft-ietf-sshm-composite-sigs-00, as OpenSSH 10.6 writes them): ML-DSA-44 key generation, the SSH wire encoding, OpenSSH private key files with bcrypt_pbkdf and Blowfish |
 | **Symmetric** | passphrase-only (`gpg -c`) encrypt/decrypt |
 | **Backup** | backup-code generation (the passphrase behind the encrypted keyring backup) |
 | **MIME** | PGP/MIME message parser + builder |
@@ -73,8 +83,15 @@ unlock, the error enum). One part is not: picking and unlocking a signing or
 certification key out of a secret ring is the app's job, through its v4 and v6
 secret-packet parsers, and the core asks the host for it through
 `PGPService.secretKeyUnlock`. Without a host, those calls throw
-`.unlockUnavailable` and everything else works. Every other seam is noted
-where it sits.
+`.unlockUnavailable` and everything else works.
+
+Secure Enclave keys (8.5.0) have their own seam, `Support/EnclaveSeam.swift`. The
+types the key generators and the composite sign and KEM code call (component
+kinds, the record, the session, the stub reader) are copied from the app as is;
+the enclave itself (CryptoKit's Secure Enclave keys) and the Keychain record are
+the host's, through `EnclaveKeySession.provider` and `EnclaveKeyStore.host`.
+Without a host, a key with an enclave component reads as one whose secret is not
+on this device. Every other seam is noted where it sits.
 
 ## What's deliberately *not* here
 

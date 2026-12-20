@@ -257,13 +257,8 @@ enum SymmetricEncryption {
             throw SymmetricEncryptionError.malformedSKESK(String(localized: "unsupported S2K type \(String(describing: s2kType))"))
         }
 
-        // Classic gpg -c carries no encrypted session key; the S2K output is it.
-        guard off == body.count else {
-            throw SymmetricEncryptionError.malformedSKESK(String(localized: "v4 SKESK with an encrypted session key is not supported"))
-        }
-
         let keySize = try cipherKeySize(cipherAlgo)
-        let sessionKey = S2K.deriveKey(
+        let derived = S2K.deriveKey(
             passphrase: passphrase,
             salt: salt,
             s2kType: s2kType,
@@ -271,7 +266,25 @@ enum SymmetricEncryption {
             codedCount: codedCount,
             keySize: keySize
         )
-        return (sessionKey, cipherAlgo)
+        // Classic gpg -c carries no encrypted session key; the S2K output is it.
+        guard off < body.count else { return (derived, cipherAlgo) }
+
+        // 8.5.0 build 2 (plan 3a, a tester's backup from PGPony Desktop): the
+        // other v4 form (RFC 4880 5.3). The rest of the packet is the session
+        // key's cipher octet and the session key, encrypted with the S2K
+        // output in CFB with an all-zero IV. Bouncy Castle writes this form,
+        // so every backup from PGPony Desktop has it, and this reader refused
+        // it. Nothing authenticates this step, so a wrong passphrase shows up
+        // as a cipher octet or length that makes no sense, or later as an MDC
+        // failure.
+        let opened = OpenPGP448.cfbDecrypt(Array(body[off...]), key: derived,
+                                           iv: [UInt8](repeating: 0, count: 16))
+        guard let sessionCipher = opened.first,
+              let sessionKeySize = try? cipherKeySize(sessionCipher),
+              opened.count == 1 + sessionKeySize else {
+            throw SymmetricEncryptionError.wrongPassphrase
+        }
+        return (Array(opened.dropFirst()), sessionCipher)
     }
 
     // Reads a LibrePGP v5 SKESK, the packet GnuPG writes for `gpg -c

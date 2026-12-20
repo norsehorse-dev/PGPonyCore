@@ -60,6 +60,11 @@ final class StreamingBinarySigner {
     /// on the SIGNING side (the verifier, which must read other implementations'
     /// output, is a different story — see StreamingBinaryVerifier).
     let algorithm: CardSignatureAlgorithm
+    /// 8.5.0 build 11 (Android 4.8.4): the hash this signature declares and
+    /// uses. `algorithm.hashAlgorithmID` unless a local signer asked for
+    /// another (the Signature hash setting); a card signer always takes the
+    /// algorithm's, which its DigestInfo and the card expect.
+    let hashAlgorithmID: UInt8
 
     /// 0x00 = binary document (the streaming large-file case this class was
     /// built for), 0x01 = canonical text. The text type exists here for the
@@ -101,13 +106,22 @@ final class StreamingBinarySigner {
         fingerprint: [UInt8],
         algorithm: CardSignatureAlgorithm = .eddsa,
         sigType: UInt8 = 0x00,
+        hashAlgorithm: UInt8? = nil,
         creationTime: Date? = nil
     ) {
         self.signingKey = signingKey
         self.rsaPrivateKey = rsaPrivateKey
         self.keyID = keyID
         self.algorithm = algorithm
-        self.hasher = CardDigestHasher(hashAlgorithmID: algorithm.hashAlgorithmID)
+        // Only a local Ed25519 or RSA signer takes a requested hash, and only
+        // SHA-256 or SHA-512, the two its finish() can sign.
+        let isLocal = signingKey != nil || rsaPrivateKey != nil
+        if isLocal, let requested = hashAlgorithm, requested == 8 || requested == 10 {
+            self.hashAlgorithmID = requested
+        } else {
+            self.hashAlgorithmID = algorithm.hashAlgorithmID
+        }
+        self.hasher = CardDigestHasher(hashAlgorithmID: self.hashAlgorithmID)
         self.sigType = sigType
 
         let seconds = UInt32((creationTime ?? Date()).timeIntervalSince1970)
@@ -128,7 +142,7 @@ final class StreamingBinarySigner {
         self.unhashedSubpackets = OpenPGPPacketBuilder.buildSignatureSubpacket(type: 16, data: keyID)
 
         // v4, [binary=0x00 or text=0x01], [EdDSA=22 or RSA=1], SHA-256.
-        var t: [UInt8] = [4, sigType, algorithm.packetAlgorithmID, algorithm.hashAlgorithmID]
+        var t: [UInt8] = [4, sigType, algorithm.packetAlgorithmID, self.hashAlgorithmID]
         t.append(UInt8((UInt16(hashed.count) >> 8) & 0xFF))
         t.append(UInt8(UInt16(hashed.count) & 0xFF))
         t.append(contentsOf: hashed)
@@ -143,7 +157,7 @@ final class StreamingBinarySigner {
     /// fine, because a reader picks its verification routine off this packet.
     var onePassPacket: [UInt8] {
         OpenPGPPacketBuilder.buildOnePassSignaturePacket(keyID: keyID, pubkeyAlgo: algorithm.packetAlgorithmID,
-                                                         hashAlgo: algorithm.hashAlgorithmID)
+                                                         hashAlgo: hashAlgorithmID)
     }
 
     /// Feed literal data. The literal packet's own header is NOT signed — a
@@ -219,7 +233,7 @@ final class StreamingBinarySigner {
         // the packet header. sigType in particular: a verifier reconstructs
         // the trailer from the packet, so a byte that differs here from what
         // was hashed produces a signature nothing can verify.
-        var body: [UInt8] = [4, sigType, algorithm.packetAlgorithmID, algorithm.hashAlgorithmID]
+        var body: [UInt8] = [4, sigType, algorithm.packetAlgorithmID, hashAlgorithmID]
         body.append(UInt8((UInt16(hashedSubpackets.count) >> 8) & 0xFF))
         body.append(UInt8(UInt16(hashedSubpackets.count) & 0xFF))
         body.append(contentsOf: hashedSubpackets)
@@ -285,7 +299,9 @@ final class StreamingBinarySigner {
             }
             var err: Unmanaged<CFError>?
             guard let signature = SecKeyCreateSignature(
-                rsaPrivateKey, .rsaSignatureDigestPKCS1v15SHA256, Data(digest) as CFData, &err
+                rsaPrivateKey,
+                hashAlgorithmID == 10 ? .rsaSignatureDigestPKCS1v15SHA512 : .rsaSignatureDigestPKCS1v15SHA256,
+                Data(digest) as CFData, &err
             ) as Data? else {
                 let msg = (err?.takeRetainedValue()).map { CFErrorCopyDescription($0) as String } ?? String(localized: "RSA signing failed")
                 throw PacketBuilderError.signingFailed(msg)
@@ -683,12 +699,15 @@ final class StreamingV6Signer: StreamingMessageSigner {
     /// primary (30/31); the algorithm octet and signature come from it.
     private let signer: V6SignatureKey
     private let fingerprint: [UInt8]          // 32-byte v6 fingerprint
-    private let salt: [UInt8]                 // 16 octets, shared with the OPS packet
+    private let salt: [UInt8]                 // 16 or 32 octets, shared with the OPS packet
+    /// 8.5.0 build 11 (plan 3m): 8, or 10 for ML-DSA-87 + Ed448 or a detached
+    /// signature under the SHA-512 setting.
+    private let hashAlgorithm: UInt8
     private let hashedSubpackets: [UInt8]
     private let unhashedSubpackets: [UInt8]
     private let rawHashedPortion: [UInt8]     // 6|type|27|8|hashedLen(4)|hashed
 
-    private var hasher = SHA256()
+    private var hasher: CardDigestHasher
     private var finished = false
 
     /// - Parameter creationTime: TEST SEAM, same role as in `StreamingBinarySigner`
@@ -701,17 +720,24 @@ final class StreamingV6Signer: StreamingMessageSigner {
         try self.init(signer: .ed25519(signingKey), fingerprint: fingerprint, salt: salt, creationTime: creationTime)
     }
 
+    /// - Parameter preferredHash: the hash an Ed25519 signer uses (8 or 10);
+    ///   composite and Ed448 signers take their own (plan 3m).
     init(signer: V6SignatureKey,
          fingerprint: [UInt8],
          salt: [UInt8]? = nil,
-         creationTime: Date? = nil) throws {
+         creationTime: Date? = nil,
+         preferredHash: UInt8 = 8) throws {
         self.signer = signer
         self.fingerprint = Array(fingerprint.prefix(32))
+        let hashAlgo = signer.documentHashAlgorithm(preferred: preferredHash)
+        self.hashAlgorithm = hashAlgo
+        self.hasher = CardDigestHasher(hashAlgorithmID: hashAlgo)
+        let saltLength = V6SignatureKey.saltLength(forHash: hashAlgo)
 
-        if let salt, salt.count == 16 {
+        if let salt, salt.count == saltLength {
             self.salt = salt
         } else {
-            var s = [UInt8](repeating: 0, count: 16)
+            var s = [UInt8](repeating: 0, count: saltLength)
             guard SecRandomCopyBytes(kSecRandomDefault, s.count, &s) == errSecSuccess else {
                 throw PacketBuilderError.signingFailed(String(localized: "could not generate v6 signature salt"))
             }
@@ -738,7 +764,7 @@ final class StreamingV6Signer: StreamingMessageSigner {
             OpenPGPPacketBuilder.buildSignatureSubpacket(type: 16, data: Array(self.fingerprint.prefix(8)))
 
         // rawHashedPortion: 6 | sigType(0x00) | algo | hash(8) | hashedLen(4) | hashed
-        var raw: [UInt8] = [6, 0x00, signer.publicKeyAlgorithm, 8]
+        var raw: [UInt8] = [6, 0x00, signer.publicKeyAlgorithm, hashAlgo]
         let hashedLen32 = UInt32(hashed.count)
         raw.append(UInt8((hashedLen32 >> 24) & 0xFF))
         raw.append(UInt8((hashedLen32 >> 16) & 0xFF))
@@ -757,7 +783,7 @@ final class StreamingV6Signer: StreamingMessageSigner {
         var body: [UInt8] = []
         body.append(6)                          // version 6
         body.append(0x00)                       // sig type: binary document
-        body.append(8)                          // hash algo: SHA-256
+        body.append(hashAlgorithm)              // hash algo: SHA-256, or SHA-512 (plan 3m)
         body.append(signer.publicKeyAlgorithm)  // pub algo: 27 Ed25519, 30/31 composite
         body.append(UInt8(salt.count))
         body.append(contentsOf: salt)
@@ -787,7 +813,7 @@ final class StreamingV6Signer: StreamingMessageSigner {
             UInt8(totalHashed4 & 0xFF),
         ]))
 
-        let digestBytes = Array(hasher.finalize())
+        let digestBytes = hasher.finalize()
         let sigBytes: [UInt8]
         do {
             sigBytes = try signer.sign(digest: digestBytes)
@@ -800,7 +826,7 @@ final class StreamingV6Signer: StreamingMessageSigner {
 
         // Packet body: 6 | type | algo | 8 | hashedLen(4) | hashed | unhashedLen(4) |
         //              unhashed | hashPrefix(2) | saltLen(1) | salt | sig
-        var sigBody: [UInt8] = [6, 0x00, signer.publicKeyAlgorithm, 8]
+        var sigBody: [UInt8] = [6, 0x00, signer.publicKeyAlgorithm, hashAlgorithm]
         let hashedLen32 = UInt32(hashedSubpackets.count)
         sigBody.append(UInt8((hashedLen32 >> 24) & 0xFF))
         sigBody.append(UInt8((hashedLen32 >> 16) & 0xFF))

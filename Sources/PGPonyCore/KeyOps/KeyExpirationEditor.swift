@@ -84,7 +84,9 @@ enum KeyExpirationEditor {
             case .notAKeyPair:
                 return String(localized: "Editing expiration requires the private key; this is a public-only key.")
             case .unsupportedAlgorithm:
-                return String(localized: "Expiration editing supports Ed25519 keys and RSA or Ed25519 hardware keys. For a software RSA or v6 key, use GnuPG.")
+                // 8.5.0 build 5 (plan 3e): software RSA is edited here now,
+                // and v6 has been since 8.2.0; the text said neither.
+                return String(localized: "Expiration editing supports Ed25519, RSA, Ed448 and v6 keys, and RSA or Ed25519 hardware keys. For any other key, use GnuPG.")
             case .missingArmoredPublicKey:
                 return String(localized: "The cached public key is missing, so the key material needed for re-signing can't be read.")
             case .noPrimaryKeyPacket:
@@ -165,6 +167,96 @@ enum KeyExpirationEditor {
             subkeyTarget: target,
             sign: { digest in Array(try signingInfo.privateKey.signature(for: Data(digest))) }
         )
+    }
+
+    // CORE NOTE: the app also has hasV4Ed25519Primary(_ model:), which reads
+    // the stored key through its SwiftData model for the model-based entry
+    // point the core leaves out.
+
+    /// 8.5.0 build 6 (plan 3f): a subkey as its binding hashes it. A v4
+    /// subkey is framed 0x99 | 2-octet length; a LibrePGP v5 subkey (the
+    /// Kyber one) 0x9A | 4-octet length, the framing Ed25519KeyGenerator
+    /// binds it with at generation. The primary here is always v4.
+    private static func subkeyDocument(_ body: [UInt8]) -> [UInt8] {
+        body.first == 5
+            ? [0x9A] + u32be(UInt32(body.count)) + body
+            : [0x99] + u16be(UInt16(body.count)) + body
+    }
+
+    // MARK: - Software RSA (8.5.0 build 5, plan 3e)
+
+    /// A re-dated copy of a v4 key with a software RSA primary. Blob based:
+    /// `secretRing` is the secret ring to splice, so this also runs on a key
+    /// that is not stored yet (a newly generated one). `signer` is the
+    /// unlocked RSA primary. A signing-capable subkey keeps its binding, as
+    /// everywhere in the v4 core: its 0x19 is not made here.
+    static func buildEditedRSAKey(
+        armoredPublic: String,
+        secretRing: Data,
+        signer: RSASigningInfo,
+        expiresAt: Date?,
+        includeCurrentSubkeys: Bool = true,
+        subkeyTarget: SubkeyTarget? = nil
+    ) async throws -> EditedKey {
+        let fp20 = Array(signer.fingerprint.suffix(20))
+        let key = signer.privateKey
+        return try await buildEditedKeyCore(
+            armoredPublic: armoredPublic,
+            expiresAt: expiresAt,
+            primaryFP20: fp20,
+            issuerKeyID: Array(fp20.suffix(8)),
+            secretRing: secretRing,
+            algorithm: .rsa,
+            includeCurrentSubkeys: includeCurrentSubkeys,
+            subkeyTarget: subkeyTarget,
+            sign: { digest in try rsaSignature(over: digest, with: key) }
+        )
+    }
+
+    /// PKCS#1 v1.5 over a SHA-256 digest, the call ClassicalSubkeyGen makes
+    /// for an RSA primary's subkey binding.
+    private static func rsaSignature(over digest: [UInt8], with key: SecKey) throws -> [UInt8] {
+        var failure: Unmanaged<CFError>?
+        // 8.5.0 build 10: the DigestInfo follows the digest's length.
+        let scheme: SecKeyAlgorithm = digest.count == 64
+            ? .rsaSignatureDigestPKCS1v15SHA512 : .rsaSignatureDigestPKCS1v15SHA256
+        guard let signature = SecKeyCreateSignature(
+            key, scheme, Data(digest) as CFData, &failure) as Data? else {
+            let message = (failure?.takeRetainedValue()).map { CFErrorCopyDescription($0) as String }
+                ?? String(localized: "RSA primary signature failed")
+            throw EditError.underlying(NSError(domain: "PGPony.Expiration", code: 3,
+                                               userInfo: [NSLocalizedDescriptionKey: message]))
+        }
+        return [UInt8](signature)
+    }
+
+    /// A newly generated v4 RSA key (not stored yet) with `interval` on its
+    /// User ID self-certification and on its encryption subkey's binding,
+    /// both counted from the primary's creation so they name the same date.
+    /// ObjectivePGP's generator takes no expiration, and the subkey that
+    /// replaces its RSA 3072 one was bound without one, so until this build
+    /// an RSA key generated with "2 years" never expired.
+    static func datingGeneratedRSAKey(
+        publicKeyData: Data,
+        secretKeyData: Data,
+        interval: TimeInterval,
+        passphrase: String?
+    ) async throws -> (publicKeyData: Data, secretKeyData: Data) {
+        let packets = try OpenPGPPacketParser.parsePackets(data: Array(publicKeyData))
+        guard let primary = packets.first(where: { $0.tag == 6 }) else { throw EditError.noPrimaryKeyPacket }
+        let creation = try OpenPGPPacketParser.parsePublicKeyFields(body: primary.body).creationTime
+        let expiresAt = Date(timeIntervalSince1970: Double(creation) + interval.rounded(.down))
+        let signer = try await runOffMainThread {
+            try PGPService.shared.extractPrimaryRSACertificationKey(
+                fromSecretKeyData: secretKeyData, passphrase: passphrase)
+        }
+        let edited = try await buildEditedRSAKey(
+            armoredPublic: armorPublicKeyBlock(Array(publicKeyData)),
+            secretRing: secretKeyData,
+            signer: signer,
+            expiresAt: expiresAt
+        )
+        return (Data(try dearmor(edited.armoredPublicKey)), edited.secretKeyData)
     }
 
     /// v8.2.0 issue #4 — software expiration edit for a v6 key. Extracts the
@@ -369,7 +461,10 @@ enum KeyExpirationEditor {
                 let sig = try OpenPGPPacketParser.parseSignaturePacket(body: pkt.body)
                 // Only treat as a self-sig if the issuer is the primary key.
                 guard isSelfIssued(sig, primaryFP20: primaryFP20) else { break }
-                if sig.signatureType == 0x13, ctx == .uid, let i = uids.indices.last {
+                // 8.5.0 build 10 (Android 4.8.1): any certification type, 0x10
+                // to 0x13, as UserIdService reads them. Keys made by Proton
+                // carry only generic (0x10) ones, and their expiry never changed.
+                if (0x10...0x13).contains(sig.signatureType), ctx == .uid, let i = uids.indices.last {
                     // 8.4.0 (plan 5d): the newest cert's subpackets are the ones carried.
                     let t = sig.creationTime ?? .distantPast
                     if uids[i].latestCert.map({ t >= $0 }) ?? true {
@@ -424,7 +519,7 @@ enum KeyExpirationEditor {
             guard let latest = s.latestBinding else { throw EditError.noSubkeyBinding }
             // Newer than the binding it replaces, so every reader picks it.
             let sigTime = max(UInt32(Date().timeIntervalSince1970), epochSeconds(latest) &+ 1)
-            let doc2 = [0x99] + u16be(UInt16(s.body.count)) + s.body
+            let doc2 = subkeyDocument(s.body)
             var embedded: [UInt8]? = nil
             if s.isSign {
                 guard let ring = target.secretRing else { throw EditError.cardSigningSubkey }
@@ -501,7 +596,7 @@ enum KeyExpirationEditor {
                 preserved: s.bindingSubpackets,
                 issuerFPData: issuerFPData
             )
-            let doc2 = [0x99] + u16be(UInt16(s.body.count)) + s.body  // 0x99 || 2-byte len || subkey body
+            let doc2 = subkeyDocument(s.body)  // 0x99 || 2-byte len || subkey body (0x9A || 4-byte len for v5)
             let packet = try await signKeyTargeted(
                 primaryBody: primaryBody, document2: doc2, sigType: 0x18,
                 algorithm: algorithm,
@@ -955,6 +1050,12 @@ enum KeyExpirationEditor {
     /// closure receives the bare SHA-256 digest and is responsible for presenting it
     /// to the card the way that algorithm needs (bare digest for EdDSA, a PKCS#1
     /// DigestInfo for RSA).
+    /// 8.5.0 build 10 (Android 4.8.0, #86): the hash a software key's new
+    /// expiry signatures use, chosen on Change Expiration (8 SHA-256, 10
+    /// SHA-512). Nil keeps the algorithm's own; never set for a hardware key,
+    /// whose RSA DigestInfo assumes SHA-256. Set with `$hashOverride.withValue`.
+    @TaskLocal static var hashOverride: UInt8? = nil
+
     static func signKeyTargeted(
         primaryBody: [UInt8],
         document2: [UInt8],
@@ -967,7 +1068,7 @@ enum KeyExpirationEditor {
         let pubAlgo = algorithm.packetAlgorithmID
         // 8.4.0 build 10 (plan 5m): SHA-256 for EdDSA and RSA, the curve's
         // hash for a card ECDSA key.
-        let hashID: UInt8 = algorithm.hashAlgorithmID
+        let hashID: UInt8 = hashOverride ?? algorithm.hashAlgorithmID
 
         // Hash input: 0x99 || len || primary body || document2 || trailer || final.
         var hashInput = Data()
@@ -986,7 +1087,9 @@ enum KeyExpirationEditor {
         hashInput.append(0xFF)
         hashInput.append(contentsOf: u32be(UInt32(trailer.count)))
 
-        let digest = algorithm.digest(hashInput)
+        var hasher = CardDigestHasher(hashAlgorithmID: hashID)
+        hasher.update(data: hashInput)
+        let digest = hasher.finalize()
         let sigBytes = try await sign(digest)
 
         // Algorithm-specific signature MPI list.
@@ -1057,7 +1160,7 @@ enum KeyExpirationEditor {
                     out += buildNewFormatPacket(tag: pkt.tag, body: pkt.body)
                     break
                 }
-                if sig.signatureType == 0x13, ctx == .uid, let replacement = newCerts[uidIdx] {
+                if (0x10...0x13).contains(sig.signatureType), ctx == .uid, let replacement = newCerts[uidIdx] {
                     // Emit the regenerated cert once per UID and drop any superseded
                     // extras, so a source key carrying multiple self-certs doesn't
                     // produce a duplicate self-signature in the output. A revoked

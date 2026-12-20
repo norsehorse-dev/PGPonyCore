@@ -261,13 +261,24 @@ class AEADService {
     /// Stretch setup is identical. Validated byte-for-byte against a reference
     /// OCB3 implementation for empty, partial, full, and multi-block inputs.
     /// v6.0 Phase V6-C.
+    /// 8.5.0 build 11: RFC 7253's nonce block for a 128-bit tag,
+    /// zeros(127 - 8 * N.count) || 1 || N: 0x01 then the nonce for the
+    /// 15-octet OpenPGP nonce, three zero octets and 0x01 before a 12-octet one.
+    static func ocbNonceBlock(_ nonce: [UInt8]) -> [UInt8] {
+        var block = [UInt8](repeating: 0, count: 16 - nonce.count) + nonce
+        block[15 - nonce.count] |= 0x01
+        return block
+    }
+
     private static func ocbEncrypt(
         plaintext: [UInt8],
         key: [UInt8],
         nonce: [UInt8],
         associatedData: [UInt8]
     ) throws -> (ciphertext: [UInt8], tag: [UInt8]) {
-        guard nonce.count == 15 else {
+        // 8.5.0 build 11: 1 to 15 octets (RFC 7253); OpenPGP uses 15,
+        // gpg-agent's protected keys 12.
+        guard (1...15).contains(nonce.count) else {
             throw AEADError.invalidNonce(String(localized: "OCB nonce must be 15 bytes, got \(nonce.count)"))
         }
         guard key.count == 16 || key.count == 24 || key.count == 32 else {
@@ -289,12 +300,8 @@ class AEADService {
         }
 
         // Initial offset from nonce (RFC 7253 §4.2), identical to ocbDecrypt.
-        let bottom = Int(nonce[14]) & 0x3F
-        var nonceBlock = [UInt8](repeating: 0, count: 16)
-        nonceBlock[0] = 0x01
-        for i in 0..<15 {
-            nonceBlock[i + 1] = nonce[i]
-        }
+        let nonceBlock = ocbNonceBlock(nonce)
+        let bottom = Int(nonceBlock[15]) & 0x3F
         var topBlock = nonceBlock
         topBlock[15] &= 0xC0
         let ktop = try aesECB(input: topBlock, key: key)
@@ -353,7 +360,7 @@ class AEADService {
         nonce: [UInt8],
         associatedData: [UInt8]
     ) throws -> [UInt8] {
-        guard nonce.count == 15 else {
+        guard (1...15).contains(nonce.count) else {
             throw AEADError.invalidNonce(String(localized: "OCB nonce must be 15 bytes, got \(nonce.count)"))
         }
         guard tag.count == 16 else {
@@ -389,34 +396,9 @@ class AEADService {
         //
         // For 15-byte (120-bit) nonce:
         //   Top = 0x00 || Nonce[0..13] with bit manipulation for bottom
-        let bottom = Int(nonce[14]) & 0x3F
-
-        // Build the nonce block: 0^7 || 1 || Nonce[0..14]
-        // For 15-byte nonce: we put 0 in byte 0 (128 - 120 = 8 bits = 1 byte of zeros,
-        // but the format is: taglen bits in top 7, then the nonce)
-        // Actually RFC 7253 for taglen=128: top byte = taglen mod 128 << 1 = 0
-        var nonceBlock = [UInt8](repeating: 0, count: 16)
-        // Copy nonce into bytes 1..15
-        for i in 0..<15 {
-            nonceBlock[i + 1] = nonce[i]
-        }
-        // Set the bit at position 128 - nonceBitLen (for 120-bit nonce, position 8, which is byte 1 bit 0)
-        // Actually: the leading byte encodes (tag_length mod 128) << 1, which for 128 is 0
-        // Then bit 128-len(nonce in bits) is set to 1
-        // For 15-byte nonce: that's bit 8 from MSB = byte 1, bit 7 (MSB of byte 1)
-        nonceBlock[0] = 0  // taglen mod 128 = 0, shifted left 1
-        nonceBlock[1] |= 0x01  // Set the separator bit (bit 127-120+1 = bit at index 120 in big-endian)
-        // Wait — let me re-read RFC 7253 more carefully.
-        // The Nonce input to OCB is at most 120 bits (15 bytes).
-        // "Nonce = num2str(TAGLEN mod 128, 7) || zeros(120-|N|) || 1 || N"
-        // So: 7 bits of (128 mod 128 = 0), then (120 - 120 = 0) zeros, then 1, then N.
-        // That's: 0000000 || 1 || N (120 bits) = 0x00 with MSB bit set after 7 zero bits = 0x01? No:
-        // 7 bits of 0 = 0000000, then 1 bit = 1, then 120 bits = nonce
-        // So byte 0 = 00000001 = 0x01, bytes 1-15 = nonce
-        nonceBlock[0] = 0x01
-        for i in 0..<15 {
-            nonceBlock[i + 1] = nonce[i]
-        }
+        // 8.5.0 build 11: the nonce block for any nonce length (ocbNonceBlock).
+        let nonceBlock = ocbNonceBlock(nonce)
+        let bottom = Int(nonceBlock[15]) & 0x3F
 
         // Clear the bottom 6 bits of byte 15 to get the "top" portion for Ktop
         var topBlock = nonceBlock

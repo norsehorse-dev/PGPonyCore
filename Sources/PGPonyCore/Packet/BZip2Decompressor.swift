@@ -90,9 +90,55 @@ enum BZip2Decompressor {
         return output
     }
 
+    // MARK: - Streaming (8.5.0 build 11, plan 2.2a)
+
+    /// A bzip2 stream decoded one block at a time (at most 900 kB of output
+    /// each), for a compressed packet inside a large file. The caller writes
+    /// each block out before asking for the next, so nothing grows with the
+    /// file; the output limit is the caller's free-space guard.
+    final class Stream {
+        private var bits: BitReader
+        private var maxBlockBytes = 0
+        private var started = false
+        private(set) var finished = false
+
+        /// - Parameter refill: the next piece of compressed input; empty at end.
+        init(refill: @escaping () throws -> [UInt8]) {
+            bits = BitReader(refill: refill)
+        }
+
+        /// The next decoded block, or nil after the end-of-stream marker.
+        func nextBlock() throws -> [UInt8]? {
+            if finished { return nil }
+            if !started {
+                guard try bits.readBits(8) == UInt32(UInt8(ascii: "B")),
+                      try bits.readBits(8) == UInt32(UInt8(ascii: "Z")),
+                      try bits.readBits(8) == UInt32(UInt8(ascii: "h")) else {
+                    throw BZip2Error.invalidHeader
+                }
+                let level = try bits.readBits(8)
+                guard level >= UInt32(UInt8(ascii: "1")), level <= UInt32(UInt8(ascii: "9")) else {
+                    throw BZip2Error.invalidHeader
+                }
+                maxBlockBytes = Int(level - UInt32(UInt8(ascii: "0"))) * 100_000
+                started = true
+            }
+            let hi = try bits.readBits(24)
+            let lo = try bits.readBits(24)
+            let magic = (UInt64(hi) << 24) | UInt64(lo)
+            if magic == 0x1772_4538_5090 {
+                _ = try bits.readBits(32)   // combined stream CRC, not verified
+                finished = true
+                return nil
+            }
+            guard magic == 0x3141_5926_5359 else { throw BZip2Error.invalidBlockHeader }
+            return try BZip2Decompressor.decodeBlock(&bits, maxBlockBytes: maxBlockBytes)
+        }
+    }
+
     // MARK: - Block decoding
 
-    private static func decodeBlock(_ bits: inout BitReader, maxBlockBytes: Int) throws -> [UInt8] {
+    fileprivate static func decodeBlock(_ bits: inout BitReader, maxBlockBytes: Int) throws -> [UInt8] {
         _ = try bits.readBits(32)          // block CRC — not verified (best-effort decoder)
         let randomized = try bits.readBits(1)
         guard randomized == 0 else { throw BZip2Error.randomizedBlockUnsupported }
@@ -258,19 +304,35 @@ enum BZip2Decompressor {
 
 /// MSB-first bit reader over a byte array — bzip2 packs fields (and Huffman
 /// codes) big-endian at the bit level, unlike DEFLATE's LSB-first streams.
+/// 8.5.0 build 11 (plan 2.2a): or over a stream, pulled a piece at a time
+/// through `refill`, for a large file that is never held whole.
 private struct BitReader {
-    private let data: [UInt8]
+    private var data: [UInt8]
     private var bytePos = 0
     private var bitPos = 0   // 0...7, next bit to read within data[bytePos], MSB first
+    private let refill: (() throws -> [UInt8])?
 
     init(_ data: [UInt8]) {
         self.data = data
+        self.refill = nil
+    }
+
+    init(refill: @escaping () throws -> [UInt8]) {
+        self.data = []
+        self.refill = refill
     }
 
     mutating func readBits(_ n: Int) throws -> UInt32 {
         var v: UInt32 = 0
         for _ in 0..<n {
-            guard bytePos < data.count else { throw BZip2Error.truncatedStream }
+            if bytePos >= data.count {
+                // bitPos is 0 here: a byte is left only after its eighth bit.
+                guard let refill else { throw BZip2Error.truncatedStream }
+                let more = try refill()
+                guard !more.isEmpty else { throw BZip2Error.truncatedStream }
+                data = more
+                bytePos = 0
+            }
             let bit = (data[bytePos] >> (7 - bitPos)) & 1
             v = (v << 1) | UInt32(bit)
             bitPos += 1

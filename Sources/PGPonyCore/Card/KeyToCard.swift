@@ -54,6 +54,10 @@ enum KeyToCard {
         /// List: B6 signature, B8 decryption, A4 authentication.
         var crt: UInt8 { cardSlot.crt }
 
+        /// 8.4.1: the slot as error details name it, by its CRT tag (B6, B8,
+        /// A4). Protocol terms, not translated, like the status beside it.
+        var statusName: String { String(format: "slot %02X", crt) }
+
         /// Generation time DO (4 octets, big-endian Unix seconds): CE / CF / D0.
         var generationTimeTag: UInt16 {
             switch self {
@@ -524,6 +528,55 @@ enum KeyToCard {
     /// RSA import format 02: CRT (e, p, q, 1/q mod p, d mod (p-1), d mod (q-1)).
     static let rsaFormatCRT: UInt8 = 0x02
 
+    /// 8.4.1 (plan 3.2): what to do with a slot's algorithm attributes before
+    /// an import, decided the way gpg's keytocard decides (rsa_writekey and
+    /// change_keyattr in scd/app-openpgp.c). A YubiKey NEO answered every
+    /// attribute write with 6A83: its applet has no PUT DATA for C1 to C3, and
+    /// its extended capabilities (C0) say the attributes cannot change.
+    enum AttributePlan: Equatable {
+        /// Import with these attributes and leave the slot's alone.
+        case keep([UInt8])
+        /// PUT DATA C1, C2 or C3 with these attributes first.
+        case write([UInt8])
+        /// The slot cannot take this key. The detail goes into the error.
+        case refuse(String)
+    }
+
+    /// - An RSA key goes into an RSA slot of the same modulus size as the slot
+    ///   reports it, with the slot's own exponent length and import format
+    ///   (format 00 when the slot reports none), and nothing is written. That
+    ///   is what gpg does, and what lets a NEO take a key.
+    /// - A different modulus size, an exponent wider than the slot's, a
+    ///   different curve or a different algorithm means a write, unless the
+    ///   card says its attributes cannot change (`changeable` false), in which
+    ///   case the move is refused before anything is sent. Nil (no C0) keeps
+    ///   the earlier behaviour: try the write.
+    static func attributePlan(kind: Kind, rsaBits: Int, rsaExponentBits: Int,
+                              current: [UInt8]?, changeable: Bool?) -> AttributePlan {
+        let wanted: [UInt8]
+        switch kind {
+        case .rsa:
+            if let c = current, c.count >= 5, c[0] == 0x01 {
+                let slotBits = Int(c[1]) << 8 | Int(c[2])
+                let slotE = Int(c[3]) << 8 | Int(c[4])
+                let format = c.count >= 6 ? c[5] : rsaFormatStandard
+                if slotBits == rsaBits && slotE >= rsaExponentBits && slotE > 0 {
+                    return .keep(attributes(kind: .rsa, rsaBits: rsaBits, eBits: slotE, rsaFormat: format))
+                }
+                wanted = attributes(kind: .rsa, rsaBits: rsaBits, eBits: max(slotE, rsaExponentBits, 17), rsaFormat: format)
+            } else {
+                wanted = attributes(kind: .rsa, rsaBits: rsaBits, eBits: max(rsaExponentBits, 17), rsaFormat: rsaFormatStandard)
+            }
+        case .ed25519, .cv25519:
+            wanted = attributes(kind: kind)
+            if sameAttributes(current: current, wanted: wanted) { return .keep(wanted) }
+        }
+        if changeable == false {
+            return .refuse("slot attributes \(current.map(hex) ?? "none"), the hardware key cannot change them")
+        }
+        return .write(wanted)
+    }
+
     /// The attributes a slot needs for a key of `kind`: RSA is
     /// 01 | n bits | e bits | import format, an EC key is its algorithm ID
     /// and curve OID. `rsaFormat` keeps the format the slot already uses.
@@ -651,6 +704,18 @@ enum KeyToCard {
             parts.append(Part(tag: 0x97, value: try fixed((bp * bq).bytes(), nBits / 8)))
         }
         return parts
+    }
+
+    /// 8.5.0 build 10 (Android 4.8.0, found on a Token2): the format to retry
+    /// an RSA import with after the card refused it, or nil when there is
+    /// nothing to retry. Only a slot this move wrote as RSA, in a format
+    /// without the modulus (00 or 02), refused with 6984 (data invalidated)
+    /// or 6A80 (wrong data): format 03 adds the CRT values and n. A kept slot
+    /// is the card's own choice and is never second-guessed.
+    static func rsaModulusRetryFormat(kind: Kind, wrote: Bool, attributes: [UInt8], sw: UInt16) -> UInt8? {
+        guard kind == .rsa, wrote, sw == 0x6984 || sw == 0x6A80,
+              let format = rsaFormat(of: attributes) else { return nil }
+        return (format == rsaFormatStandard || format == rsaFormatCRT) ? 0x03 : nil
     }
 
     /// The parts for an EC key: 92 with the private scalar or seed.
