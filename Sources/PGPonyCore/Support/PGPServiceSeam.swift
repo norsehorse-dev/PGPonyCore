@@ -290,32 +290,47 @@ final class PGPService {
         // KEK = HKDF-SHA256(IKM = S2K key, no salt,
         //                   info = [packetTagID, 0x06, cipher-algo, AEAD-algo]).
         // RFC 9580 §5.5.3 ¶9 — provides key separation between cipher/AEAD.
-        let info: [UInt8] = [packetTagID, 0x06, cipherAlgo, aeadAlgo]
-        let kek = try OpenPGPPacketParser.hkdfSHA256(
-            ikm: s2kKey, salt: [], info: info, outputLength: keySize
-        )
-
-        pgpDebugLog("DEBUG V6 Argon2: derived \(s2kKey.count)-byte S2K key and the \(kek.count)-byte KEK")
-
         // AAD = packetTagID || public-key packet body (from the version octet).
-        let aad: [UInt8] = [packetTagID] + publicBody
+        //
+        // 8.5.1 build 2: PGPony Android before 4.8.6 RC3 protected a composite
+        // ML-DSA primary (algorithms 30/31) as if it were a subkey, binding 0xC7
+        // into both the info and the AAD instead of the primary's 0xC5. Such a
+        // key failed here as a wrong passphrase. For a composite primary, try the
+        // correct 0xC5 first and then 0xC7. A wrong tag fails OCB's
+        // authentication and never yields wrong plaintext, so the retry is safe.
+        let algoID: UInt8 = publicBody.count > 5 ? publicBody[5] : 0
+        let tagCandidates = Self.v6UnlockTagCandidates(packetTagID: packetTagID, algorithm: algoID)
 
         // Decrypt with AEAD (single chunk, tag appended). At this point all
         // parameters parsed cleanly, so an authentication-tag failure means the
         // derived KEK is wrong — i.e. the passphrase is wrong. Surface it as
         // invalidPassphrase so the caller re-prompts, rather than letting the raw
         // AEAD error bubble up and be misreported as "no matching decryption key".
-        let decrypted: [UInt8]
-        do {
-            decrypted = try AEADService.decryptWithAppendedTag(
-                data: encryptedWithTag,
-                key: kek,
-                nonce: nonce,
-                aeadAlgo: aeadAlgo,
-                associatedData: aad
+        var opened: [UInt8]?
+        for tagID in tagCandidates {
+            let info: [UInt8] = [tagID, 0x06, cipherAlgo, aeadAlgo]
+            let kek = try OpenPGPPacketParser.hkdfSHA256(
+                ikm: s2kKey, salt: [], info: info, outputLength: keySize
             )
-        } catch {
-            pgpDebugLog("DEBUG V6 AEAD: tag verification failed (\(error)) — treating as wrong passphrase")
+            let aad: [UInt8] = [tagID] + publicBody
+            do {
+                opened = try AEADService.decryptWithAppendedTag(
+                    data: encryptedWithTag,
+                    key: kek,
+                    nonce: nonce,
+                    aeadAlgo: aeadAlgo,
+                    associatedData: aad
+                )
+                if tagID != packetTagID {
+                    pgpDebugLog("DEBUG V6 AEAD: opened with packet tag \(String(format: "%02x", tagID)) (older PGPony Android composite primary)")
+                }
+                break
+            } catch {
+                pgpDebugLog("DEBUG V6 AEAD: tag verification failed with packet tag \(String(format: "%02x", tagID)) (\(error))")
+            }
+        }
+        guard let decrypted = opened else {
+            pgpDebugLog("DEBUG V6 AEAD: no packet tag opened it, treating as wrong passphrase")
             throw PGPServiceError.invalidPassphrase
         }
 
@@ -329,6 +344,18 @@ final class PGPService {
         }
 
         return decrypted
+    }
+
+    /// 8.5.1 build 2: the packet-type octets to try when unlocking a v6 secret
+    /// key packet protected with S2K usage 253. Always the packet's own octet
+    /// first. A composite ML-DSA primary (algorithm 30 or 31, packet 0xC5) also
+    /// gets 0xC7, the octet PGPony Android used for those primaries before
+    /// 4.8.6 RC3. Keys are always re-protected with the packet's own octet.
+    static func v6UnlockTagCandidates(packetTagID: UInt8, algorithm: UInt8) -> [UInt8] {
+        if packetTagID == 0xC5, CompositeSignSuite.forAlgorithm(algorithm) != nil {
+            return [0xC5, 0xC7]
+        }
+        return [packetTagID]
     }
 
     /// Get AES key size from OpenPGP cipher ID

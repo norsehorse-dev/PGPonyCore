@@ -986,6 +986,124 @@ class OpenPGPPacketBuilder {
         return buildNewFormatPacket(tag: 1, body: Data(body))
     }
 
+    /// 8.5.1 (PGPonyCore #6): the v3 PKESK for an ML-KEM composite (RFC
+    /// 9980 4.3.1 and A.2.3), for a SEIPDv1 message. The recipient is the
+    /// subkey's 8-octet key ID, and the cipher rides in clear before the
+    /// wrapped session key, because SEIPDv1 names none; AES only. The inverse
+    /// of the v3 branch of `OpenPGPPacketParser.parsePKESKv3`:
+    ///   3 | keyID(8) | algo | ecdhCipherText | mlkemCipherText | len(1) | cipher(1) | wrapped
+    private static func buildV3CompositePKESKPacket(
+        sessionKey: [UInt8],
+        sessionAlgorithmID: UInt8,
+        recipient: CompositeRecipient
+    ) throws -> Data {
+        guard [7, 8, 9].contains(sessionAlgorithmID) else {
+            throw PacketBuilderError.invalidKeyData(String(localized: "a v3 composite PKESK needs AES"))
+        }
+        let keyID: [UInt8]
+        switch recipient.subkeyFingerprint.count {
+        case 32: keyID = Array(recipient.subkeyFingerprint.prefix(8))   // v6: the first 8 octets
+        case 20: keyID = Array(recipient.subkeyFingerprint.suffix(8))   // v4: the last 8 octets
+        default:
+            throw PacketBuilderError.invalidKeyData(String(localized: "composite PKESK needs a 32-byte v6 or 20-byte v4 fingerprint"))
+        }
+        let enc = try CompositeKEMService.encapsulate(
+            mlkemPublicKey: Data(recipient.mlkemPublic),
+            ecdhPublicKey: Data(recipient.x25519Public),
+            suite: recipient.suite
+        )
+        let wrapped = try AESKeyWrap.wrap(plaintext: sessionKey, kek: Array(enc.kek))
+        var body: [UInt8] = [3]
+        body.append(contentsOf: keyID)
+        body.append(recipient.suite.algId)
+        body.append(contentsOf: Array(enc.ecdhCipherText))
+        body.append(contentsOf: Array(enc.mlkemCipherText))
+        body.append(UInt8(wrapped.count + 1))
+        body.append(sessionAlgorithmID)
+        body.append(contentsOf: wrapped)
+        return buildNewFormatPacket(tag: 1, body: Data(body))
+    }
+
+    // MARK: - Recipient features (8.5.1, PGPonyCore #6)
+
+    /// What a recipient's certificate says about the encrypted container:
+    /// whether it takes SEIPDv2 (Features subpacket, bit 0x08; nil when the
+    /// certificate has no Features subpacket) and its preferred symmetric
+    /// algorithms (nil when it lists none).
+    struct RecipientFeatures: Equatable {
+        let seipdV2: Bool?
+        let symmetricPreferences: [UInt8]?
+        let isV6Key: Bool
+
+        /// RFC 9580 13.7: a v6 key with no Features subpacket takes SEIPDv2.
+        var takesSEIPDv2: Bool { seipdV2 ?? isV6Key }
+    }
+
+    /// Read `RecipientFeatures` from a transferable public key: the newest
+    /// direct-key signature (0x1F) by the primary that carries the subpacket,
+    /// else the newest User ID certification (0x10 to 0x13) by the primary
+    /// that does, each looked up separately for Features and for the cipher
+    /// preferences. Nil when there is no primary key packet.
+    static func recipientFeatures(publicKeyData: [UInt8]) -> RecipientFeatures? {
+        guard let packets = try? OpenPGPPacketParser.parsePackets(data: publicKeyData),
+              let primary = packets.first(where: { $0.tag == 6 || $0.tag == 5 }),
+              let version = primary.body.first else { return nil }
+        let isV6 = version == 6
+        let primaryBody: [UInt8]
+        if primary.tag == 5 {
+            if isV6, primary.body.count >= 10 {
+                let n = Int(primary.body[6]) << 24 | Int(primary.body[7]) << 16 | Int(primary.body[8]) << 8 | Int(primary.body[9])
+                primaryBody = Array(primary.body.prefix(10 + n))
+            } else {
+                primaryBody = OpenPGPPacketParser.v4PublicPrefix(secretBody: primary.body) ?? primary.body
+            }
+        } else {
+            primaryBody = primary.body
+        }
+        let primaryKeyID: [UInt8] = isV6
+            ? Array(OpenPGPPacketParser.computeV6Fingerprint(packetBody: primaryBody).prefix(8))
+            : Array(OpenPGPPacketParser.computeV4Fingerprint(packetBody: primaryBody).suffix(8))
+
+        var direct: [OpenPGPPacketParser.ParsedSignature] = []
+        var certs: [OpenPGPPacketParser.ParsedSignature] = []
+        for packet in packets {
+            if packet.tag == 14 || packet.tag == 7 { break }   // the primary's own signatures come first
+            guard packet.tag == 2, let sig = try? OpenPGPPacketParser.parseSignaturePacket(body: packet.body) else { continue }
+            if let issuer = sig.issuerKeyID, issuer != primaryKeyID { continue }
+            if sig.signatureType == 0x1F { direct.append(sig) }
+            else if (0x10...0x13).contains(sig.signatureType) { certs.append(sig) }
+        }
+        func newestValue(_ type: UInt8) -> [UInt8]? {
+            for group in [direct, certs] {
+                let carrying = group.filter { sig in sig.hashedSubpackets.contains { $0.type == type } }
+                if let sig = carrying.max(by: { ($0.creationTime ?? .distantPast) < ($1.creationTime ?? .distantPast) }) {
+                    return sig.hashedSubpackets.first { $0.type == type }?.data
+                }
+            }
+            return nil
+        }
+        let features = newestValue(30)
+        return RecipientFeatures(
+            seipdV2: features.map { ($0.first ?? 0) & 0x08 != 0 },
+            symmetricPreferences: newestValue(11),
+            isV6Key: isV6
+        )
+    }
+
+    /// The container for a set of recipients: SEIPDv2 only when every one
+    /// takes it, and for SEIPDv1 the first of AES-256, AES-192 and AES-128
+    /// that every recipient listing preferences lists (AES-128 needs no
+    /// listing, RFC 9580 9.3). A recipient whose certificate could not be
+    /// read (nil) changes nothing.
+    static func envelopeFormat(for recipients: [RecipientFeatures?]) -> (allowSEIPDv2: Bool, seipdV1Cipher: UInt8) {
+        let known = recipients.compactMap { $0 }
+        let allowV2 = known.allSatisfy { $0.takesSEIPDv2 }
+        let cipher: UInt8 = [9, 8].first { c in
+            known.allSatisfy { $0.symmetricPreferences?.contains(c) ?? true }
+        } ?? 7
+        return (allowV2, cipher)
+    }
+
     // MARK: - Multi-recipient envelope (8.3.0, planning 4.4)
 
     /// One recipient of a message whose set includes a post-quantum key.
@@ -995,7 +1113,9 @@ class OpenPGPPacketBuilder {
     /// with MDC) otherwise. In SEIPDv2 every key gets a v6 PKESK (35/36 for a
     /// composite, 25 for v6 X25519, 18 and 1 in v6 form for v4 Cv25519 and
     /// RSA); in SEIPDv1 the v3 forms. A LibrePGP key gets its v3 algo-8 PKESK
-    /// in either container, the only form GnuPG defines for it.
+    /// in either container, the only form GnuPG defines for it. 8.5.1
+    /// (PGPonyCore #6): SEIPDv2 also needs every recipient to take it
+    /// (`envelopeFormat`); otherwise a composite key gets the v3 form too.
     enum EnvelopeRecipient {
         case composite(CompositeRecipient)
         case x25519V6(Cv25519Recipient)
@@ -1018,21 +1138,43 @@ class OpenPGPPacketBuilder {
     /// One AES-256 session key wrapped once per recipient. The session key is
     /// generated here so the in-memory and streaming paths share the packet
     /// builder and cannot drift.
-    static func buildMultiRecipientEnvelope(recipients: [EnvelopeRecipient]) throws -> SessionKeyEnvelope {
+    ///
+    /// 8.5.1 (PGPonyCore #6): `allowSEIPDv2` is false when a recipient's
+    /// certificate does not advertise SEIPDv2 (`envelopeFormat`). The message
+    /// is then SEIPDv1 even with a composite recipient, which gets the v3
+    /// composite PKESK (RFC 9980 4.3.1), and `seipdV1Cipher` is the AES the
+    /// recipients prefer. A Proton post-quantum key advertises SEIPDv1 only,
+    /// and Proton did not open the v6 PKESK + SEIPDv2 it was sent.
+    static func buildMultiRecipientEnvelope(recipients: [EnvelopeRecipient],
+                                            allowSEIPDv2: Bool = true,
+                                            seipdV1Cipher: UInt8 = 9) throws -> SessionKeyEnvelope {
         guard !recipients.isEmpty else { throw PacketBuilderError.noRecipients }
-        let isV6 = recipients.contains { $0.isComposite } || recipients.allSatisfy { $0.isV6Key }
-        // AES-256 in both containers: the v6 ecosystem rejects AES-128, and the
-        // LibrePGP KEK derivation binds the cipher id, so one value everywhere.
-        let cipherID: UInt8 = 9
-        var sessionKey = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, 32, &sessionKey) == errSecSuccess else {
+        let isV6 = allowSEIPDv2 && (recipients.contains { $0.isComposite } || recipients.allSatisfy { $0.isV6Key })
+        // AES-256 for SEIPDv2: the v6 ecosystem rejects AES-128. For SEIPDv1 the
+        // AES the recipients take, AES-256 unless one of them does not list it.
+        // The LibrePGP KEK derivation binds the cipher id, so the same value goes
+        // into every PKESK.
+        let cipherID: UInt8 = isV6 ? 9 : seipdV1Cipher
+        let keyLength: Int
+        switch cipherID {
+        case 7: keyLength = 16
+        case 8: keyLength = 24
+        case 9: keyLength = 32
+        default: throw PacketBuilderError.invalidKeyData(String(localized: "unsupported session cipher \(String(describing: cipherID))"))
+        }
+        var sessionKey = [UInt8](repeating: 0, count: keyLength)
+        guard SecRandomCopyBytes(kSecRandomDefault, keyLength, &sessionKey) == errSecSuccess else {
             throw PacketBuilderError.sessionKeyGenerationFailed
         }
         var packets = Data()
         for recipient in recipients {
             switch recipient {
             case .composite(let r):
-                packets.append(try buildCompositePKESKPacket(sessionKey: sessionKey, recipient: r))
+                if isV6 {
+                    packets.append(try buildCompositePKESKPacket(sessionKey: sessionKey, recipient: r))
+                } else {
+                    packets.append(try buildV3CompositePKESKPacket(sessionKey: sessionKey, sessionAlgorithmID: cipherID, recipient: r))
+                }
             case .x25519V6(let r):
                 if isV6 {
                     packets.append(try buildV6PKESKPacket(sessionKey: sessionKey, recipient: r))
@@ -1067,9 +1209,12 @@ class OpenPGPPacketBuilder {
         signingInfo: Ed25519SigningInfo? = nil,
         prebuiltSignature: (packet: [UInt8], keyID: [UInt8])? = nil,
         filename: String? = nil,
-        armor: Bool = true
+        armor: Bool = true,
+        allowSEIPDv2: Bool = true,
+        seipdV1Cipher: UInt8 = 9
     ) throws -> Data {
-        let envelope = try buildMultiRecipientEnvelope(recipients: recipients)
+        let envelope = try buildMultiRecipientEnvelope(recipients: recipients, allowSEIPDv2: allowSEIPDv2,
+                                                       seipdV1Cipher: seipdV1Cipher)
         var message = envelope.recipientPackets
         if envelope.isV6 {
             message.append(try buildSEIPDv2Packet(

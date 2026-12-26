@@ -15,7 +15,17 @@ app code, just the core.
 
 ## What's in here
 
-This tree is the **PGPony 8.5.0** core.
+This tree is the **PGPony 8.5.1** core.
+
+Changed in 8.5.1: the encrypted container can follow the recipients' certificates
+(#6). `OpenPGPPacketBuilder.recipientFeatures` reads a certificate's Features and
+cipher preferences, and `envelopeFormat` picks SEIPDv2 only when every recipient
+takes it (a v6 key without a Features subpacket does, RFC 9580 section 13.7),
+otherwise SEIPDv1 and its AES; the host passes the answer to the message builder.
+An ML-KEM composite recipient of a SEIPDv1 message gets the v3 PKESK of RFC 9980
+section 4.3.1. ECDH session keys padded past 8 octets, as go-crypto pads them,
+unwrap. Passphrase-protected ML-DSA primaries from PGPony Android before 4.8.6,
+which bound the subkey packet's tag instead of the primary's, unlock.
 
 Added in 8.5.0: key generation with post-quantum components held in the Secure
 Enclave, on both v6 composite tiers and per component (through a seam, below);
@@ -59,7 +69,7 @@ no such caveat and needs only CoreNFC.
 | Area | Files |
 |---|---|
 | **Ed448** | Ed448 and X448 keys, LibrePGP v5 and RFC 9580 v6: key parsing, unlock, streaming signing and the key editor (expiration, User IDs, subkeys) |
-| **Packet** | OpenPGP packet builder + parser (RFC 9580 / v6, partial body lengths, SEIPD v1/v2), multi-recipient envelopes across classical, composite and LibrePGP recipients, streaming binary signing, a from-scratch BZip2 decoder for compression algorithm 3, input size limits, and armor extraction from surrounding text |
+| **Packet** | OpenPGP packet builder + parser (RFC 9580 / v6, partial body lengths, SEIPD v1/v2), multi-recipient envelopes across classical, composite and LibrePGP recipients, container selection from the recipients' Features and cipher preferences, streaming binary signing, a from-scratch BZip2 decoder for compression algorithm 3, input size limits, and armor extraction from surrounding text |
 | **Primitives** | AEAD/OCB, AES key-wrap (RFC 3394), Argon2 + classic S2K, Cv25519 ECDH, NIST P-256/384/521 ECDH and ECDSA (RFC 6637), X448 (RFC 7748), Ed448 (RFC 8032), brainpoolP256r1/384r1/512r1 (RFC 5639) ECDH and ECDSA verification, DSA verification (FIPS 186), a big unsigned integer with Montgomery arithmetic, Ed25519 keygen, Keccak/KMAC/SHA3-256/SHA3-512/SHAKE128/SHAKE256 |
 | **PQC** | ML-KEM via the vendored liboqs + composite-KEM packet handling (RFC 9980): ML-KEM-768 with X25519 (algorithm 35, on v6 and v4 keys) and ML-KEM-1024 with X448 (algorithm 36); composite ML-DSA-65 with Ed25519 (algorithm 30) and ML-DSA-87 with Ed448 (algorithm 31) signatures (sign and verify, iOS 26); the LibrePGP ML-KEM-768 + brainpoolP256r1 and ML-KEM-1024 + brainpoolP384r1 composites |
 | **LibrePGP** | LibrePGP (v5) encrypt / decrypt / combiner for GnuPG interop |

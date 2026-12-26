@@ -470,10 +470,16 @@ class Cv25519ECDHService {
     }
 
     /// PKCS5 unpad
-    private static func pkcs5Unpad(_ data: [UInt8]) -> [UInt8] {
-        guard let last = data.last, last > 0 && last <= 8 else { return data }
+    /// 8.5.1 (PGPonyDesktop #16, iOS side): any pad length, not 1 to 8 only.
+    /// RFC 9580 11.5 pads to a multiple of 8, but go-crypto (Proton) pads the
+    /// session key to 40 octets, which with AES-128 is 21 octets of pad; the
+    /// old limit returned that data unpadded and the session key read from it
+    /// was wrong. At least one octet (the cipher id) has to stay in front of
+    /// the pad; the checksum after the key catches anything else.
+    static func pkcs5Unpad(_ data: [UInt8]) -> [UInt8] {
+        guard let last = data.last, last > 0 else { return data }
         let padLen = Int(last)
-        guard data.count >= padLen else { return data }
+        guard data.count > padLen else { return data }
         // Verify all padding bytes are the same
         let padStart = data.count - padLen
         for i in padStart..<data.count {
